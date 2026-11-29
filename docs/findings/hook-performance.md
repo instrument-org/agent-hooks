@@ -43,6 +43,10 @@ ESLint compiles each package's TypeScript flat config through jiti and caches th
 
 Warming the cache in the background at session start would move that cost off the turn-end path. Not currently done: it needs a change in each consuming repo's hook config rather than here.
 
+## Where a real turn end spent its time
+
+Each Stop writes its per-step times to `stop-timings.log` in the checkout's shared git dir (`docs/architecture/format-hook.md`). Read those before timing a step by hand: they are real turns under real load, which a bench run on a quiet machine is not.
+
 ## Three ways to measure this wrong
 
 Every one of these produced a confidently wrong number during the work above.

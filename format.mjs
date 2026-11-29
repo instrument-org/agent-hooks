@@ -77,6 +77,41 @@ async function execTool(file, arguments_, options) {
   });
 }
 
+// -------------------------------------------------------------------------
+// Stop timings
+//
+// Each Stop appends one line per checkout to stop-timings.log in that
+// checkout's shared git dir: how long each step took, in milliseconds, so a
+// slow turn end says where its time went. `cut` marks related tests stopped
+// at their deadline. Knip and the related tests run side by side, so their
+// times overlap and add up to more than the total.
+// -------------------------------------------------------------------------
+
+async function timed(times, step, run) {
+  const start = performance.now();
+  try {
+    return await run();
+  } finally {
+    times[step] = (times[step] ?? 0) + Math.round(performance.now() - start);
+  }
+}
+
+async function logStopTimings(repoRoot, line) {
+  const { ok, stdout } = await execTool(
+    "git",
+    ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    { cwd: repoRoot },
+  );
+  if (!ok) {
+    return;
+  }
+  try {
+    fs.appendFileSync(path.join(stdout.trim(), "stop-timings.log"), `${line}\n`);
+  } catch {
+    // Best effort: a missing line costs only this turn's timing.
+  }
+}
+
 async function runBatched(repoRoot, files, run) {
   if (files.length === 0) {
     return "";
@@ -697,7 +732,7 @@ function firstLines(message = "", count = 6) {
   return message.trim().split("\n").slice(0, count).join("\n  ");
 }
 
-async function runRelatedTests(repoRoot, relativePaths) {
+async function runRelatedTests(repoRoot, relativePaths, times = {}) {
   const byPackage = new Map();
   for (const file of relativePaths.filter((file) => LINT_EXT.test(file))) {
     const manifest = owningManifest(repoRoot, file);
@@ -725,6 +760,7 @@ async function runRelatedTests(repoRoot, relativePaths) {
   for (const [packageDirectory, files] of byPackage) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
+      times.cut = 1;
       break;
     }
     const outputFile = path.join(
@@ -758,6 +794,9 @@ async function runRelatedTests(repoRoot, relativePaths) {
     try {
       report = JSON.parse(fs.readFileSync(outputFile, "utf8"));
     } catch {
+      if (Date.now() >= deadline) {
+        times.cut = 1;
+      }
       continue;
     } finally {
       fs.rmSync(outputFile, { force: true });
@@ -793,7 +832,11 @@ function snapshotMtimes(repoRoot, relativePaths) {
 
 // Returns whatever oxlint could not fix, what knip finds unused, and which
 // related tests fail, when `report` is set.
-async function formatFiles(repoRoot, relativePaths, { report = false } = {}) {
+async function formatFiles(
+  repoRoot,
+  relativePaths,
+  { report = false, times = {} } = {},
+) {
   if (relativePaths.length === 0 || !isInstrumentRepoRoot(repoRoot)) {
     return { lint: "", tests: "", unused: "" };
   }
@@ -802,7 +845,9 @@ async function formatFiles(repoRoot, relativePaths, { report = false } = {}) {
   // extension on purpose: typos reads prose, shell scripts, and TOML as
   // readily as it reads code, and typos.toml is the one place that decides
   // what is in scope.
-  await runBatched(repoRoot, relativePaths, runTypos);
+  await timed(times, "typos", () =>
+    runBatched(repoRoot, relativePaths, runTypos),
+  );
 
   const oxfmtFiles = relativePaths.filter((relativePath) =>
     OXFMT_EXT.test(relativePath),
@@ -811,11 +856,15 @@ async function formatFiles(repoRoot, relativePaths, { report = false } = {}) {
     LINT_EXT.test(relativePath),
   );
 
-  await runBatched(repoRoot, oxfmtFiles, runOxfmt);
+  await timed(times, "oxfmt", () =>
+    runBatched(repoRoot, oxfmtFiles, runOxfmt),
+  );
 
   const before = snapshotMtimes(repoRoot, lintFiles);
-  const lintReport = await runBatched(repoRoot, lintFiles, (root, batch) =>
-    runOxlint(root, batch, { report }),
+  const lintReport = await timed(times, "oxlint", () =>
+    runBatched(repoRoot, lintFiles, (root, batch) =>
+      runOxlint(root, batch, { report }),
+    ),
   );
 
   // Lint fixes can change layout, so finish with oxfmt -- but only over the
@@ -826,7 +875,9 @@ async function formatFiles(repoRoot, relativePaths, { report = false } = {}) {
       OXFMT_EXT.test(relativePath) &&
       before.get(relativePath) !== after.get(relativePath),
   );
-  await runBatched(repoRoot, rewritten, runOxfmt);
+  await timed(times, "oxfmt", () =>
+    runBatched(repoRoot, rewritten, runOxfmt),
+  );
 
   // Last, over the code as the fixes left it: a fix that drops an unused
   // import can be what leaves an export unused, and the tests should see the
@@ -834,8 +885,10 @@ async function formatFiles(repoRoot, relativePaths, { report = false } = {}) {
   // side by side.
   const [unused, tests] = report
     ? await Promise.all([
-        runKnip(repoRoot, relativePaths),
-        runRelatedTests(repoRoot, relativePaths),
+        timed(times, "knip", () => runKnip(repoRoot, relativePaths)),
+        timed(times, "tests", () =>
+          runRelatedTests(repoRoot, relativePaths, times),
+        ),
       ])
     : ["", ""];
 
@@ -990,18 +1043,32 @@ async function handleStop({ data, repoRoot }) {
   for (const { relativePaths, repoRoot: root } of groupByCheckout(
     editedPaths,
   )) {
-    const regenerated = await runTurnEnd(root, relativePaths, {
-      regenerate: true,
-    });
+    const start = performance.now();
+    const times = {};
+    const regenerated = await timed(times, "regenerate", () =>
+      runTurnEnd(root, relativePaths, { regenerate: true }),
+    );
     const { lint, tests, unused } = await formatFiles(root, relativePaths, {
       report: shouldReport,
+      times,
     });
     found.lint += lint;
     found.tests += tests;
     found.unused += unused;
     if (shouldReport) {
-      found.turnEnd += regenerated + (await runTurnEnd(root, relativePaths));
+      found.turnEnd +=
+        regenerated +
+        (await timed(times, "turn-end", () =>
+          runTurnEnd(root, relativePaths),
+        ));
     }
+    const steps = Object.entries(times)
+      .map(([step, ms]) => `${step}=${ms}`)
+      .join(" ");
+    await logStopTimings(
+      root,
+      `${new Date().toISOString()} ${ledgerId(data)} ${data.hook_event_name ?? "stop"} files=${relativePaths.length} ${steps} total=${Math.round(performance.now() - start)}`,
+    );
   }
 
   const reason = buildReason(found);
