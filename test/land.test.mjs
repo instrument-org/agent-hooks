@@ -1,0 +1,240 @@
+// Runs land.sh for real, several landings at once, in throwaway repositories:
+// a bare origin, a primary checkout on main and one worktree per branch. The
+// repo's checks are a stub that records each run and fails on cue, so what is
+// tested is the queue and the batches.
+//
+//   node --test test/*.test.mjs
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+
+const landScript = path.join(import.meta.dirname, "..", "land.sh");
+const roots = [];
+after(() => {
+  for (const root of roots) rmSync(root, { recursive: true, force: true });
+});
+
+// Runs once per check; `broken*` files fail any check, and clash-a with
+// clash-b fails only the two together.
+const stubChecks = `#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == preview ]] && exit 0
+changed=$(git diff --name-only "$2"...HEAD | tr '\\n' ' ')
+echo "$1 $(git branch --show-current): $changed" >> "$LAND_TEST_LOG"
+sleep "\${LAND_TEST_CHECK_SECONDS:-0}"
+if grep -q 'broken' <<< "$changed"; then echo "stub: broken" >&2; exit 1; fi
+if [[ -f clash-a && -f clash-b ]]; then echo "stub: clash" >&2; exit 1; fi
+`;
+
+function makeRepo() {
+  const root = mkdtempSync(path.join(tmpdir(), "land-test-"));
+  roots.push(root);
+  const emptyConfig = path.join(root, "gitconfig");
+  writeFileSync(emptyConfig, "");
+  const log = path.join(root, "checks.log");
+  writeFileSync(log, "");
+  // The developer's own git config (signing, hooks) stays out.
+  const env = {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: emptyConfig,
+    GIT_CONFIG_NOSYSTEM: "1",
+    LAND_TEST_LOG: log,
+    LAND_POLL_SECONDS: "1",
+  };
+  const main = path.join(root, "main");
+  const git = (cwd, ...args) =>
+    execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim();
+
+  git(root, "init", "--quiet", "--bare", "-b", "main", "origin.git");
+  git(root, "init", "--quiet", "-b", "main", "main");
+  git(main, "config", "user.name", "test");
+  git(main, "config", "user.email", "test@example.com");
+  git(main, "remote", "add", "origin", path.join(root, "origin.git"));
+  mkdirSync(path.join(main, "scripts"));
+  writeFileSync(path.join(main, "scripts/land-checks.sh"), stubChecks, { mode: 0o755 });
+  writeFileSync(path.join(main, ".gitignore"), "node_modules\n");
+  writeFileSync(path.join(main, "README"), "one\ntwo\nthree\n");
+  git(main, "add", ".");
+  git(main, "commit", "--quiet", "-m", "start");
+  git(main, "push", "--quiet", "-u", "origin", "main");
+
+  const commit = (cwd, files) => {
+    for (const [file, text] of Object.entries(files)) {
+      writeFileSync(path.join(cwd, file), text);
+    }
+    git(cwd, "add", ...Object.keys(files));
+    git(cwd, "commit", "--quiet", "-m", `add ${Object.keys(files).join(" ")}`);
+  };
+
+  const branch = (name, files) => {
+    const tree = path.join(root, name);
+    git(main, "worktree", "add", "--quiet", "-b", name, tree, "main");
+    mkdirSync(path.join(tree, "node_modules"));
+    commit(tree, files);
+  };
+
+  const land = (name, { args = [], checkSeconds = 0 } = {}) =>
+    new Promise((resolve) => {
+      const child = spawn("bash", [landScript, ...args], {
+        cwd: path.join(root, name),
+        env: { ...env, LAND_TEST_CHECK_SECONDS: String(checkSeconds) },
+      });
+      let out = "";
+      child.stdout.on("data", (data) => (out += data));
+      child.stderr.on("data", (data) => (out += data));
+      child.on("close", (code) => resolve({ name, code, out }));
+    });
+
+  const checks = () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
+
+  // Waits until a landing is in its checks, so the ones started next queue.
+  const checking = async (name) => {
+    for (let i = 0; i < 200; i++) {
+      if (checks().some((line) => line.includes(` ${name}:`))) return;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error(`${name} never started its checks`);
+  };
+
+  const onMain = (file) => git(main, "ls-tree", "--name-only", "main", "--", file) === file;
+
+  const queueLeft = () => {
+    const queue = path.join(main, ".git/land-queue");
+    return existsSync(queue) ? readdirSync(queue) : [];
+  };
+
+  return { root, main, git, commit, branch, land, checks, checking, onMain, queueLeft };
+}
+
+const landed = ({ name, code, out }) => assert.equal(code, 0, `${name}:\n${out}`);
+
+test("landing queue and batches", { concurrency: true, timeout: 120_000 }, async (t) => {
+  await t.test("lands the branches waiting behind a landing as one batch", async () => {
+    const repo = makeRepo();
+    repo.branch("first", { "first.txt": "1" });
+    for (const name of ["b", "c", "d", "solo"]) {
+      repo.branch(name, { [`${name}.txt`]: name });
+    }
+
+    const first = repo.land("first", { checkSeconds: 3 });
+    await repo.checking("first");
+    const rest = await Promise.all([
+      repo.land("b"),
+      repo.land("c"),
+      repo.land("d"),
+      repo.land("solo", { args: ["--alone"] }),
+    ]);
+    const results = [await first, ...rest];
+
+    for (const result of results) {
+      landed(result);
+      assert.ok(repo.onMain(`${result.name}.txt`));
+    }
+    // first alone, solo alone, and b, c and d together.
+    const runs = repo.checks();
+    assert.equal(runs.length, 3, runs.join("\n"));
+    assert.equal(runs.filter((line) => /b\.txt c\.txt d\.txt/.test(line)).length, 1);
+    assert.equal(results.filter(({ out }) => out.includes("batch; main is at")).length, 2);
+    assert.equal(
+      repo.git(repo.main, "rev-parse", "origin/main"),
+      repo.git(repo.main, "rev-parse", "main"),
+    );
+    assert.equal(repo.git(repo.main, "worktree", "list").split("\n").length, 1);
+    assert.deepEqual(repo.queueLeft(), []);
+  });
+
+  await t.test("a batch that fails its checks lands each branch alone", async () => {
+    const repo = makeRepo();
+    repo.branch("first", { "first.txt": "1" });
+    repo.branch("good", { "good.txt": "g" });
+    repo.branch("bad", { "broken.txt": "x" });
+
+    const first = repo.land("first", { checkSeconds: 3 });
+    await repo.checking("first");
+    const [good, bad] = await Promise.all([repo.land("good"), repo.land("bad")]);
+    landed(await first);
+
+    landed(good);
+    assert.notEqual(bad.code, 0);
+    assert.match(bad.out, /the checks failed/);
+    assert.ok(repo.onMain("good.txt"));
+    assert.ok(!repo.onMain("broken.txt"));
+    // first, the batch, then good and bad each alone.
+    assert.equal(repo.checks().length, 4);
+    assert.ok(existsSync(path.join(repo.root, "bad")));
+    assert.deepEqual(repo.queueLeft(), []);
+  });
+
+  await t.test("two branches that only fail together land one of them", async () => {
+    const repo = makeRepo();
+    repo.branch("first", { "first.txt": "1" });
+    repo.branch("a", { "clash-a": "a" });
+    repo.branch("b", { "clash-b": "b" });
+
+    const first = repo.land("first", { checkSeconds: 3 });
+    await repo.checking("first");
+    const results = await Promise.all([repo.land("a"), repo.land("b")]);
+    landed(await first);
+
+    assert.deepEqual(results.map(({ code }) => code === 0).sort(), [false, true]);
+    assert.notEqual(repo.onMain("clash-a"), repo.onMain("clash-b"));
+  });
+
+  await t.test("a branch whose commits conflict with the batch lands alone", async () => {
+    const repo = makeRepo();
+    repo.branch("first", { "first.txt": "1" });
+    repo.branch("left", { README: "one\nleft\nthree\n" });
+    repo.branch("right", { README: "one\nright\nthree\n" });
+
+    const first = repo.land("first", { checkSeconds: 3 });
+    await repo.checking("first");
+    const results = await Promise.all([repo.land("left"), repo.land("right")]);
+    landed(await first);
+
+    const [ok, refused] = results[0].code === 0 ? results : [results[1], results[0]];
+    landed(ok);
+    assert.notEqual(refused.code, 0);
+    assert.match(ok.out, new RegExp(`left ${refused.name} out of the batch`));
+    assert.match(refused.out, /stopped on a conflict/);
+  });
+
+  await t.test("main moving during the checks is rebased onto and checked again", async () => {
+    const repo = makeRepo();
+    repo.branch("first", { "first.txt": "1" });
+
+    const first = repo.land("first", { checkSeconds: 3 });
+    await repo.checking("first");
+    repo.commit(repo.main, { "elsewhere.txt": "e" });
+    const result = await first;
+
+    landed(result);
+    assert.match(result.out, /main moved; checking types again/);
+    assert.ok(repo.onMain("elsewhere.txt") && repo.onMain("first.txt"));
+    assert.deepEqual(
+      repo.checks().map((line) => line.split(" ")[0]),
+      ["all", "types"],
+    );
+  });
+
+  await t.test("refuses a repo with no checks to land with", async () => {
+    const repo = makeRepo();
+    repo.git(repo.main, "rm", "--quiet", "scripts/land-checks.sh");
+    repo.git(repo.main, "commit", "--quiet", "-m", "drop checks");
+    repo.branch("first", { "first.txt": "1" });
+    const result = await repo.land("first");
+
+    assert.notEqual(result.code, 0);
+    assert.match(result.out, /no scripts\/land-checks.sh/);
+  });
+});

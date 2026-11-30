@@ -12,9 +12,26 @@ d=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
 
 The guard skips the hook when the session's folder is no longer a checkout, most often a worktree removed while a session was still in it; without it every hook after that fails on `/node_modules/...`. The common dir finds the primary checkout's `node_modules` from a worktree that has none of its own. Codex reads a hook's stdout as JSON, so there the skip is `|| { printf '{}'; exit 0; }`.
 
+## Landing
+
+`land.sh` lands a linked worktree on its target branch: rebase, check, fast-forward, push, remove the worktree. Landings take turns through a queue under the shared git dir, and the one whose turn it is takes the branches waiting behind it into a batch it checks once; a batch that fails lands each branch alone. Its header has the details and options.
+
+A consuming repo provides `scripts/land-checks.sh` (`preview|all|types <target>`, checking `git diff <target>...HEAD`) and a `scripts/land.sh` that starts this one from the worktree's own `node_modules`, falling back to the primary checkout's:
+
+```sh
+#!/usr/bin/env bash
+for root in "$(git rev-parse --show-toplevel)" "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"; do
+  [[ -f "$root/node_modules/@instrument-org/agent-hooks/land.sh" ]] && exec bash "$root/node_modules/@instrument-org/agent-hooks/land.sh" "$@"
+done
+echo "land: agent-hooks is not installed; run pnpm install" >&2
+exit 1
+```
+
+`check-slots.sh` is what bounds landings, and any other heavy check a repo's hooks run, to a number at once across every checkout; source it and see its header.
+
 ## Updating
 
-1. Edit `format.mjs`, verify with the scripts below, push, tag
+1. Edit, verify with the scripts below, push, tag
 2. In each consuming repo `agent-reference.json` lists: `pnpm update @instrument-org/agent-hooks`
 3. Commit the lockfile bump
 
@@ -23,6 +40,9 @@ The guard skips the hook when the session's folder is no longer a checkout, most
 Both scripts run against a real consuming repo (one with `node_modules` installed) and confine their fixtures to a temp directory inside it, removed on exit. Neither touches anything else, which matters because a consuming repo usually has work in progress.
 
 ```sh
+# land.sh's queue and batches, in throwaway repositories
+node --test test/*.test.mjs
+
 # 28 behavioural assertions: what formats when, what is left alone,
 # the parallel-agent scoping guarantee, nested worktrees, blocking,
 # related tests, shell edits, and degenerate input

@@ -1,7 +1,13 @@
 {
   "name": "@instrument-org/agent-hooks",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "type": "module",
-  "files": ["format.mjs"],
-  "engines": { "node": ">=22" }
+  "files": [
+    "format.mjs",
+    "land.sh",
+    "check-slots.sh"
+  ],
+  "engines": {
+    "node": ">=22"
+  }
 }
