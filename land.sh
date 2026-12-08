@@ -13,6 +13,14 @@
 #   scripts/land-checks.sh preview <target>  # printed before queuing, never enforced
 #   scripts/land-checks.sh all <target>      # what CI would fail on for the change
 #   scripts/land-checks.sh types <target>    # after the target moved on other files
+#   scripts/land-checks.sh moved <target> <file>...
+#                                            # after the target moved and changed these
+#                                            # files the landing changes too
+#
+# `moved` is optional: a repo whose land-checks.sh answers `modes` with a list
+# naming it gets it, and any other gets `all` in its place. A tree that passed
+# `all` is recorded under the shared git dir, so a landing rerun on the same
+# tree does not check it again.
 #
 # Landings take turns, one at a time across every worktree. The one whose turn
 # it is takes the branches waiting behind it into its own landing: it puts their
@@ -26,7 +34,10 @@
 # that changes the lockfile or holds a merge. --alone keeps this branch out of
 # batches either way.
 #
-# When the target moves during the checks it rebases and checks again, and it
+# When the target moves during the checks it rebases and checks again: the
+# types alone when the target's new commits changed none of the files the
+# landing changes, the files both changed when they did. It keeps doing so for
+# up to 20 minutes (LAND_MOVE_SECONDS) while the checks pass. It also
 # waits for another session's uncommitted edits to files the branch changes
 # rather than touch them; those are that session's work, so never discard or
 # stash them to get a landing through. The push takes every commit the local
@@ -336,12 +347,26 @@ take_batch() {
 }
 take_batch
 
-# Runs one of land-checks.sh's checks over everything the landing holds. A batch
-# that fails is dissolved and this branch checked alone, in full.
+# Trees that passed `all`, by their hash: the same tree passes the same checks,
+# so a rerun after a landing gave up checks it again only if the target moved.
+passed=$(git rev-parse --path-format=absolute --git-common-dir)/land-pass
+mkdir -p "$passed"
+find "$passed" -type f -mtime +1 -delete 2> /dev/null || true
+
+# Runs one of land-checks.sh's checks over everything the landing holds, with
+# any files the check takes after the target. A batch that fails is dissolved
+# and this branch checked alone, in full.
 check() {
-  local size=$((${#batch[@]} + 1))
-  if "$checks" "$1" "$target"; then
+  local size=$((${#batch[@]} + 1)) tree
+  tree=$(git rev-parse 'HEAD^{tree}')
+  if [[ "$1" == all && -e "$passed/$tree" ]]; then
+    echo "land: this tree passed the checks before; not checking it again"
+    check_slot_log "land-checks skip $size"
+    return 0
+  fi
+  if "$checks" "$1" "$target" "${@:2}"; then
     check_slot_log "land-checks pass $size"
+    [[ "$1" != all ]] || touch "$passed/$tree"
     return 0
   fi
   check_slot_log "land-checks fail $size"
@@ -403,25 +428,43 @@ $left"
   fi
 }
 
+# Whether the repo's checks take `moved`, rechecking only the files the target
+# and the landing both changed.
+checks_moved=false
+if "$checks" modes 2> /dev/null | grep -qw moved; then
+  checks_moved=true
+fi
+
 # The target keeps moving while the checks run, so rebase onto wherever it went and
-# check again before fast-forwarding.
-for attempt in 1 2 3 4 5 6; do
+# check again before fast-forwarding, for as long as LAND_MOVE_SECONDS allows.
+move_budget=${LAND_MOVE_SECONDS:-1200}
+move_started=$SECONDS
+while true; do
   wait_for_target
   if [[ "$push" == true ]]; then
     sync_target
   fi
   git -C "$target_root" merge --ff-only --quiet "$branch" 2> /dev/null && break
-  ((attempt < 6)) || fail "$target kept moving under the landing; rerun"
-  [[ "$(git rev-parse "$target")" != "$checked_base" ]] || continue
+  ((SECONDS - move_started < move_budget)) ||
+    fail "$target kept moving under the landing for ${move_budget}s; rerun"
+  if [[ "$(git rev-parse "$target")" == "$checked_base" ]]; then
+    sleep "${LAND_POLL_SECONDS:-3}"
+    continue
+  fi
   moved=$(git diff --name-only "$checked_base" "$target")
   size=${#batch[@]}
   rebase_onto_target
   changed=$(git diff --name-only "$target"...HEAD)
   [[ -n "$changed" ]] || fail "$target already has everything on $branch"
+  both=$(comm -12 <(sort <<< "$moved") <(sort <<< "$changed"))
   if ((${#batch[@]} < size)); then
     # Dissolving the batch checked this branch alone already.
     continue
-  elif [[ -n "$(comm -12 <(sort <<< "$moved") <(sort <<< "$changed"))" ]]; then
+  elif [[ -n "$both" && "$checks_moved" == true ]]; then
+    echo "land: $target moved and changed files this landing changes; checking those again"
+    # shellcheck disable=SC2086
+    check moved $both
+  elif [[ -n "$both" ]]; then
     echo "land: $target moved and changed files this landing changes; checking again"
     check all
   else

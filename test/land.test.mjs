@@ -27,11 +27,18 @@ after(() => {
 
 // Runs once per check; `broken*` files fail any check, and clash-a with
 // clash-b fails only the two together.
+// LAND_TEST_MODES is what it answers `modes` with; unset, it answers as a
+// repo's checks from before `moved` do.
 const stubChecks = `#!/usr/bin/env bash
 set -euo pipefail
 [[ "$1" == preview ]] && exit 0
+if [[ "$1" == modes ]]; then
+  [[ -n "\${LAND_TEST_MODES:-}" ]] || exit 1
+  echo "$LAND_TEST_MODES"
+  exit 0
+fi
 changed=$(git diff --name-only "$2"...HEAD | tr '\\n' ' ')
-echo "$1 $(git branch --show-current): $changed" >> "$LAND_TEST_LOG"
+echo "$1 $(git branch --show-current): $changed\${3:+| \${*:3}}" >> "$LAND_TEST_LOG"
 sleep "\${LAND_TEST_CHECK_SECONDS:-0}"
 if grep -q 'broken' <<< "$changed"; then echo "stub: broken" >&2; exit 1; fi
 if [[ -f clash-a && -f clash-b ]]; then echo "stub: clash" >&2; exit 1; fi
@@ -84,11 +91,11 @@ function makeRepo() {
     commit(tree, files);
   };
 
-  const land = (name, { args = [], checkSeconds = 0 } = {}) =>
+  const land = (name, { args = [], checkSeconds = 0, extraEnv = {} } = {}) =>
     new Promise((resolve) => {
       const child = spawn("bash", [landScript, ...args], {
         cwd: path.join(root, name),
-        env: { ...env, LAND_TEST_CHECK_SECONDS: String(checkSeconds) },
+        env: { ...env, LAND_TEST_CHECK_SECONDS: String(checkSeconds), ...extraEnv },
       });
       let out = "";
       child.stdout.on("data", (data) => (out += data));
@@ -225,6 +232,51 @@ test("landing queue and batches", { concurrency: true, timeout: 120_000 }, async
       repo.checks().map((line) => line.split(" ")[0]),
       ["all", "types"],
     );
+  });
+
+  for (const [modes, recheck] of [
+    ["preview all types moved", "moved"],
+    [undefined, "all"],
+  ]) {
+    await t.test(`main changing the landing's own files rechecks with ${recheck}`, async () => {
+      const repo = makeRepo();
+      repo.commit(repo.main, { notes: "a\nb\nc\nd\ne\n" });
+      repo.git(repo.main, "push", "--quiet", "origin", "main");
+      repo.branch("first", { notes: "A\nb\nc\nd\ne\n", "first.txt": "1" });
+
+      const extraEnv = modes ? { LAND_TEST_MODES: modes } : {};
+      const first = repo.land("first", { checkSeconds: 3, extraEnv });
+      await repo.checking("first");
+      repo.commit(repo.main, { notes: "a\nb\nc\nd\nE\n" });
+      const result = await first;
+
+      landed(result);
+      const runs = repo.checks();
+      assert.deepEqual(
+        runs.map((line) => line.split(" ")[0]),
+        ["all", recheck],
+      );
+      if (recheck === "moved") assert.match(runs[1], /\| notes$/);
+    });
+  }
+
+  await t.test("a rerun on a tree that passed its checks skips them", async () => {
+    const repo = makeRepo();
+    repo.branch("first", { "first.txt": "1" });
+    // Another session's edit to the same file in the primary checkout holds
+    // the fast-forward until the wait gives up.
+    writeFileSync(path.join(repo.main, "first.txt"), "theirs");
+    const held = await repo.land("first", {
+      args: ["--no-push"],
+      extraEnv: { LAND_WAIT_SECONDS: "0" },
+    });
+    assert.notEqual(held.code, 0);
+    rmSync(path.join(repo.main, "first.txt"));
+
+    const result = await repo.land("first", { args: ["--no-push"] });
+    landed(result);
+    assert.match(result.out, /passed the checks before/);
+    assert.equal(repo.checks().length, 1);
   });
 
   await t.test("refuses a repo with no checks to land with", async () => {
