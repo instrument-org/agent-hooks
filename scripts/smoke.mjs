@@ -10,7 +10,7 @@
 // exit, including on failure. Nothing outside that directory is touched, which
 // matters because a consuming repo usually has real work in progress.
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -611,6 +611,35 @@ async function main() {
       "a file the command does not name stays out, though it changed meanwhile",
       !neighborLedger.includes(neighbor) && read(neighbor) === UNFORMATTED_TS,
       `ledger: ${neighborLedger.trim()}`,
+    );
+
+    // A session in one checkout writing in another it cds into, the way an
+    // agent edits its worktree from the primary checkout.
+    const otherCheckout = path.join(fixtureRoot, "other");
+    fs.mkdirSync(otherCheckout);
+    execFileSync("git", ["init", "-q"], { cwd: otherCheckout });
+    process.env.AGENT_HOOKS_SMOKE_OTHER = otherCheckout;
+    const otherSession = session("shell-other-checkout");
+    const otherPayload = (event) => ({
+      cwd: repoRoot,
+      hook_event_name: event,
+      session_id: otherSession,
+      tool_input: {
+        command: 'cd "$AGENT_HOOKS_SMOKE_OTHER" && cat > elsewhere.ts',
+      },
+      tool_name: "Bash",
+      tool_use_id: "toolu_smoke_other",
+    });
+    await runHook({ cwd: repoRoot, hook, payload: otherPayload("PreToolUse") });
+    const elsewhere = fixture("other/elsewhere.ts", UNFORMATTED_TS);
+    await runHook({ cwd: repoRoot, hook, payload: otherPayload("PostToolUse") });
+    const otherLedger = fs.existsSync(ledgerFile(otherSession))
+      ? read(ledgerFile(otherSession))
+      : "";
+    check(
+      "a file written in a checkout the command cds into joins the ledger",
+      otherLedger.includes(elsewhere),
+      `ledger: ${otherLedger.trim()}`,
     );
 
     console.log("\nEdge cases");

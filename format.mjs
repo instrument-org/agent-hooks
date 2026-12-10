@@ -361,6 +361,9 @@ function takeSessionEdits(sessionId) {
 // edit, formatted like an Edit. A file a parallel agent saves in the same
 // checkout during those seconds is not named by this command, so it stays
 // out of the ledger; a script that writes files it never names is missed.
+// The checkouts looked at are the session's and each one the command `cd`s
+// into, so a session in one checkout that edits a worktree from Bash still
+// formats and records what it wrote there.
 // -------------------------------------------------------------------------
 
 function shellSnapshotFile(sessionId, toolUseId) {
@@ -410,8 +413,62 @@ async function dirtyFiles(cwd) {
   return files;
 }
 
+// A `cd` or `pushd` target, with `~`, `$VAR` and `${VAR}` expanded the way
+// the shell would; a single-quoted target is taken literally.
+function expandShellWord(word) {
+  if (word.startsWith("'")) {
+    return word.slice(1, -1);
+  }
+  const unquoted = word.startsWith('"') ? word.slice(1, -1) : word;
+  const tilde =
+    unquoted === "~" || unquoted.startsWith("~/")
+      ? os.homedir() + unquoted.slice(1)
+      : unquoted;
+  return tilde.replaceAll(
+    /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g,
+    (_, braced, bare) => process.env[braced ?? bare] ?? "",
+  );
+}
+
+// The session's directory and every directory the command changes into, in
+// order, each resolved against the one before it.
+function shellDirectories(command, cwd) {
+  const directories = [cwd];
+  let current = cwd;
+  const cdPattern =
+    /(?:^|[;&|(\n])\s*(?:cd|pushd)\s+("[^"]*"|'[^']*'|[^\s;&|)]+)/g;
+  for (const match of command.matchAll(cdPattern)) {
+    const target = expandShellWord(match[1]);
+    if (target === "" || target === "-") {
+      continue;
+    }
+    current = path.resolve(current, target);
+    directories.push(current);
+  }
+  return directories;
+}
+
+// Dirty files across every checkout the command may write in, each checkout
+// read once.
+async function shellDirtyFiles({ cwd, data }) {
+  const command =
+    typeof data.tool_input?.command === "string" ? data.tool_input.command : "";
+  const roots = new Set();
+  for (const directory of shellDirectories(command, data.cwd ?? cwd)) {
+    const root = getCheckoutRoot(path.join(directory, "_"));
+    if (root) {
+      roots.add(root);
+    }
+  }
+  if (roots.size === 0) {
+    return undefined;
+  }
+  const results = await Promise.all([...roots].map((root) => dirtyFiles(root)));
+  return Object.assign({}, ...results.filter(Boolean));
+}
+
 async function snapshotBeforeShell({ cwd, data }) {
-  const files = await dirtyFiles(data.cwd ?? cwd);
+  const files = await shellDirtyFiles({ cwd, data });
   if (!files || !data.session_id) {
     return;
   }
@@ -436,7 +493,7 @@ async function recordShellEdits({ cwd, data }) {
   } catch {
     return;
   }
-  const after = await dirtyFiles(data.cwd ?? cwd);
+  const after = await shellDirtyFiles({ cwd, data });
   if (!after) {
     return;
   }
