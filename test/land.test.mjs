@@ -13,6 +13,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -91,9 +92,12 @@ function makeRepo() {
     commit(tree, files);
   };
 
-  const land = (name, { args = [], checkSeconds = 0, extraEnv = {} } = {}) =>
+  // `then` runs after land.sh in the same shell, as the shell an agent ran it
+  // from does.
+  const land = (name, { args = [], checkSeconds = 0, extraEnv = {}, then } = {}) =>
     new Promise((resolve) => {
-      const child = spawn("bash", [landScript, ...args], {
+      const command = then ? ["-c", `bash "$0" "$@" && ${then}`, landScript] : [landScript];
+      const child = spawn("bash", [...command, ...args], {
         cwd: path.join(root, name),
         env: { ...env, LAND_TEST_CHECK_SECONDS: String(checkSeconds), ...extraEnv },
       });
@@ -302,6 +306,25 @@ test("landing queue and batches", { concurrency: true, timeout: 120_000 }, async
     landed(result);
     assert.match(result.out, /passed the checks before/);
     assert.equal(repo.checks().length, 1);
+  });
+
+  await t.test("leaves the shell that ran it a folder to stand in, removed by a later landing", async () => {
+    const repo = makeRepo();
+    repo.branch("first", { "first.txt": "1" });
+    repo.branch("second", { "second.txt": "2" });
+    const folder = path.join(repo.root, "first");
+
+    const first = await repo.land("first", { then: "pwd -P" });
+    landed(first);
+    assert.deepEqual(readdirSync(folder), []);
+    assert.equal(repo.git(repo.main, "worktree", "list").split("\n").length, 2);
+
+    // Older than the minute a landing leaves the shell that ran it.
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(folder, old, old);
+    landed(await repo.land("second"));
+    assert.ok(!existsSync(folder));
+    assert.deepEqual(readdirSync(path.join(repo.root, "second")), []);
   });
 
   await t.test("refuses a repo with no checks to land with", async () => {

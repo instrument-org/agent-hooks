@@ -134,7 +134,26 @@ batchable() {
 # the landing whose turn it is, and `alone` one that no batch may take.
 # The copy beside this script, which matches it.
 source "$(dirname "${BASH_SOURCE[0]}")/check-slots.sh"
-queue="$(git rev-parse --path-format=absolute --git-common-dir)/land-queue"
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+queue="$common_dir/land-queue"
+
+# Removes the folders earlier landings emptied (see finish) once the shell that
+# ran each has had a minute to move on. One that is no longer empty was taken
+# for something else and is left alone.
+remove_emptied() {
+  local list="$common_dir/land-emptied" folder
+  mv "$list" "$list.$$" 2> /dev/null || return 0
+  while read -r folder; do
+    [[ -d "$folder" ]] || continue
+    if [[ -n "$(find "$folder" -maxdepth 0 -empty -mmin -1)" ]]; then
+      printf '%s\n' "$folder" >> "$list"
+    else
+      rmdir "$folder" 2> /dev/null || true
+    fi
+  done < "$list.$$"
+  rm -f "$list.$$"
+}
+remove_emptied
 mkdir -p "$queue"
 entry="$queue/$(date +%s)-$$"
 mkdir "$entry"
@@ -216,10 +235,19 @@ finish() {
   fi
 
   if [[ "$keep" == false ]]; then
+    # The shell that started this is still in the worktree, and a shell whose
+    # folder is gone fails its next `pwd` (an agent harness tracking the
+    # shell's folder reports the landing as failed). So this empties the
+    # worktree and unregisters it the way `git worktree remove --force` would,
+    # but keeps its folder, which the next landing removes once nothing is in it.
+    local worktree_git_dir
+    worktree_git_dir=$(git rev-parse --absolute-git-dir)
+    [[ "$worktree_git_dir" == "$common_dir/worktrees/"* ]] ||
+      fail "landed, but $worktree_root's git dir is $worktree_git_dir, which is no linked worktree's; remove it by hand"
     cd "$main_root"
-    # --force because git refuses to remove a worktree holding a submodule
-    # (registry/ in instrument), clean or not; the branch is on the target by now.
-    git worktree remove --force "$worktree_root"
+    find "$worktree_root" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    rm -rf "$worktree_git_dir"
+    printf '%s\n' "$worktree_root" >> "$common_dir/land-emptied"
     git branch --quiet -D "$branch"
     echo "land: removed $worktree_root and $branch"
   fi
