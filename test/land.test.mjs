@@ -153,12 +153,37 @@ test("landing queue and batches", { concurrency: true, timeout: 120_000 }, async
     assert.equal(runs.length, 3, runs.join("\n"));
     assert.equal(runs.filter((line) => /b\.txt c\.txt d\.txt/.test(line)).length, 1);
     assert.equal(results.filter(({ out }) => out.includes("batch; main is at")).length, 2);
+    // Checks that list no after-push mode get no CI command.
+    assert.ok(results.every(({ out }) => !out.includes("after-push")));
     assert.equal(
       repo.git(repo.main, "rev-parse", "origin/main"),
       repo.git(repo.main, "rev-parse", "main"),
     );
     assert.equal(repo.git(repo.main, "worktree", "list").split("\n").length, 1);
     assert.deepEqual(repo.queueLeft(), []);
+  });
+
+  await t.test("hands every pushed landing, a batch's included, the after-push command for its push", async () => {
+    const repo = makeRepo();
+    for (const name of ["first", "b", "c"]) {
+      repo.branch(name, { [`${name}.txt`]: name });
+    }
+    const extraEnv = { LAND_TEST_MODES: "preview all types moved after-push" };
+
+    const first = repo.land("first", { checkSeconds: 3, extraEnv });
+    await repo.checking("first");
+    const rest = await Promise.all([repo.land("b", { extraEnv }), repo.land("c", { extraEnv })]);
+    const results = [await first, ...rest];
+
+    const pushed = repo.git(repo.main, "rev-parse", "main");
+    for (const result of results) {
+      landed(result);
+      assert.match(result.out, /scripts\/land-checks\.sh after-push main [0-9a-f]{40}\)/);
+    }
+    // b and c went in as one push, the last.
+    for (const result of rest) {
+      assert.ok(result.out.includes(`after-push main ${pushed})`), result.out);
+    }
   });
 
   await t.test("a batch that fails its checks lands each branch alone", async () => {

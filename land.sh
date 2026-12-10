@@ -46,7 +46,10 @@
 # landing.
 #
 # It never waits or refuses over CI on the target: fix a failure this branch
-# touches before landing, and name the rest in your report.
+# touches before landing, and name the rest in your report. A repo whose
+# land-checks.sh answers `modes` with `after-push` gets, after a push, the
+# command that says what CI on it turned red, for the session to start in the
+# background and fix what it names.
 set -euo pipefail
 
 keep=false
@@ -223,6 +226,14 @@ finish() {
   exit 0
 }
 
+# The command that says what CI on the pushed `$1` turned red, where the
+# target's land-checks.sh has it.
+after_push() {
+  local checks_at="$target_root/scripts/land-checks.sh"
+  "$checks_at" modes 2> /dev/null | grep -qw after-push || return 0
+  echo "land: start this in the background, and fix what it says the push turned red: (cd \"$target_root\" && scripts/land-checks.sh after-push $target $1)"
+}
+
 # Another landing took this branch into its batch and landed it.
 landed_in_batch() {
   local kind sha holder
@@ -235,6 +246,7 @@ landed_in_batch() {
   [[ "$kind" == landed ]] ||
     fail "landed on local $target in $holder's batch, but its push failed and the worktree was kept; fix what it printed, then run: git -C \"$target_root\" push origin $target"
   echo "land: landed in $holder's batch; $target is at $(git log -1 --format='%h %s' "$sha")"
+  [[ "$push" == true ]] && after_push "$sha"
   finish
 }
 
@@ -494,6 +506,7 @@ if [[ "$push" == true ]]; then
     fail "landed on local $target, but the push failed and the worktree was kept; fix what it printed, then run: git -C \"$target_root\" push origin $target"
   fi
   echo "land: pushed $target"
+  after_push "$(git -C "$target_root" rev-parse "$target")"
 fi
 report_batch landed
 release_check_slot
