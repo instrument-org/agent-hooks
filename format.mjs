@@ -1069,6 +1069,25 @@ function readStdin() {
   });
 }
 
+// A gitignored file is scratch the turn made for itself (a probe script in
+// .tmp/, a *.local/ note) and never lands, so the Stop pass leaves it out:
+// fixing its lint or its tests would be work on something nobody keeps. A
+// tracked file stays in even under an ignored folder, as git check-ignore
+// reports only untracked matches.
+async function dropIgnored(repoRoot, relativePaths) {
+  const { stdout } = await execTool(
+    "git",
+    ["check-ignore", "--", ...relativePaths],
+    { cwd: repoRoot },
+  );
+  // Git may print a Windows path with forward slashes.
+  const slashed = (relativePath) => relativePath.replaceAll("\\", "/");
+  const ignored = new Set(stdout.split(/\r?\n/).filter(Boolean).map(slashed));
+  return relativePaths.filter(
+    (relativePath) => !ignored.has(slashed(relativePath)),
+  );
+}
+
 async function handleStop({ data, repoRoot }) {
   if (getStopRoots({ data, repoRoot }).length === 0) {
     return "{}";
@@ -1097,9 +1116,12 @@ async function handleStop({ data, repoRoot }) {
   // stale is written again before the related tests read it, and the rest run
   // over the code as the fixes left it.
   const found = { lint: "", tests: "", turnEnd: "", unused: "" };
-  for (const { relativePaths, repoRoot: root } of groupByCheckout(
-    editedPaths,
-  )) {
+  for (const group of groupByCheckout(editedPaths)) {
+    const root = group.repoRoot;
+    const relativePaths = await dropIgnored(root, group.relativePaths);
+    if (relativePaths.length === 0) {
+      continue;
+    }
     const start = performance.now();
     const times = {};
     const regenerated = await timed(times, "regenerate", () =>

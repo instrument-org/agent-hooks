@@ -385,6 +385,31 @@ async function main() {
       `got: ${noLoop.trim().slice(0, 200)}`,
     );
 
+    // A gitignored file is the turn's own scratch, so the same unfixable lint
+    // in one is left out of the report rather than handed back as work.
+    const ignoredSession = session("ignored");
+    fs.writeFileSync(path.join(fixtureRoot, ".gitignore"), "scratch/\n");
+    fs.mkdirSync(path.join(fixtureRoot, "scratch"));
+    const ignoredFile = fixture(
+      "scratch/bad.ts",
+      "export const o = { a: 1, a: 2 };\n",
+    );
+    seedLedger(ignoredSession, [ignoredFile]);
+    const ignoredStop = await runHook({
+      cwd: repoRoot,
+      hook,
+      payload: {
+        hook_event_name: "Stop",
+        session_id: ignoredSession,
+        stop_hook_active: false,
+      },
+    });
+    check(
+      "unfixable lint in a gitignored file does not block Stop",
+      ignoredStop.trim() === "{}",
+      `got: ${ignoredStop.trim().slice(0, 300)}`,
+    );
+
     // A subagent's payloads carry the parent's session_id and its own
     // agent_id. Its edits are checked when it stops, and the parent's turn
     // end, which often comes while the subagent is still writing, skips them.

@@ -34,6 +34,8 @@ Every recorded edit is appended to `<tmp>/instrument-agent-hooks/<session>.txt`.
 
 Files older than a week are pruned on each `Stop`.
 
+**Scratch.** `Stop` leaves out every file git ignores, such as a probe script in `.tmp/` or a `*.local/` note, since the turn made it for itself and it never lands. A tracked file under an ignored folder is still checked.
+
 ## Shell edits
 
 An agent writes files from Bash as well as through Edit and Write: a heredoc, `sed -i`, a script. Nothing in a Bash event names those files, and before this they reached neither the immediate format nor the Stop sweep. So `PreToolUse` on Bash notes every changed or untracked file with its mtime, in the session's checkout and in each checkout the command `cd`s or `pushd`es into (with `~` and `$VAR` expanded), so a session in the primary checkout that edits its worktree from Bash is covered, (`git status`, about 25ms), and `PostToolUse` records each one whose mtime moved, or that became dirty, during the command, formatting it like an Edit. The two together add about 140ms to a Bash call, almost all of it Node starting twice.
