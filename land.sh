@@ -308,7 +308,8 @@ if [[ "$push" == true ]]; then
 fi
 
 # The queue entries this landing took into its batch, and the tip of its own
-# commits without them.
+# commits without them. macOS's bash 3.2 calls an empty array unbound under
+# set -u, so a loop over the batch reads ${batch[@]+"${batch[@]}"}.
 batch=()
 own_tip=
 
@@ -317,7 +318,7 @@ own_tip=
 dissolve_batch() {
   local member
   echo "land: $1; landing each branch alone, starting with $branch"
-  for member in "${batch[@]}"; do
+  for member in ${batch[@]+"${batch[@]}"}; do
     (touch "$member/alone" && rm -f "$member/claim" && echo alone > "$member/result") 2> /dev/null || true
   done
   batch=()
@@ -524,7 +525,7 @@ fi
 # Tells each landing in the batch what came of it.
 report_batch() {
   local member
-  for member in "${batch[@]}"; do
+  for member in ${batch[@]+"${batch[@]}"}; do
     (echo "$1 $landed $branch" > "$member/result") 2> /dev/null || true
   done
 }
