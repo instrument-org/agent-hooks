@@ -21,6 +21,9 @@ import path from "node:path";
 import { after, test } from "node:test";
 
 const landScript = path.join(import.meta.dirname, "..", "land.sh");
+// On a Mac, /bin/bash is bash 3.2, the oldest bash a landing runs under: an
+// agent's shell starts it when no newer bash comes first on its PATH.
+const shell = existsSync("/bin/bash") ? "/bin/bash" : "bash";
 const roots = [];
 after(() => {
   for (const root of roots) rmSync(root, { recursive: true, force: true });
@@ -96,8 +99,8 @@ function makeRepo() {
   // from does.
   const land = (name, { args = [], checkSeconds = 0, extraEnv = {}, then } = {}) =>
     new Promise((resolve) => {
-      const command = then ? ["-c", `bash "$0" "$@" && ${then}`, landScript] : [landScript];
-      const child = spawn("bash", [...command, ...args], {
+      const command = then ? ["-c", `${shell} "$0" "$@" && ${then}`, landScript] : [landScript];
+      const child = spawn(shell, [...command, ...args], {
         cwd: path.join(root, name),
         env: { ...env, LAND_TEST_CHECK_SECONDS: String(checkSeconds), ...extraEnv },
       });
