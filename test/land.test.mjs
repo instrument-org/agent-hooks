@@ -26,8 +26,8 @@ after(() => {
   for (const root of roots) rmSync(root, { recursive: true, force: true });
 });
 
-// Runs once per check; `broken*` files fail any check, and clash-a with
-// clash-b fails only the two together.
+// Runs once per check; `broken*` files fail any check, `ci-red*` files only
+// `ci`, and clash-a with clash-b fails only the two together.
 // LAND_TEST_MODES is what it answers `modes` with; unset, it answers as a
 // repo's checks from before `moved` do.
 const stubChecks = `#!/usr/bin/env bash
@@ -42,6 +42,7 @@ changed=$(git diff --name-only "$2"...HEAD | tr '\\n' ' ')
 echo "$1 $(git branch --show-current): $changed\${3:+| \${*:3}}" >> "$LAND_TEST_LOG"
 sleep "\${LAND_TEST_CHECK_SECONDS:-0}"
 if grep -q 'broken' <<< "$changed"; then echo "stub: broken" >&2; exit 1; fi
+if [[ "$1" == ci ]] && grep -q 'ci-red' <<< "$changed"; then echo "stub: ci red" >&2; exit 1; fi
 if [[ -f clash-a && -f clash-b ]]; then echo "stub: clash" >&2; exit 1; fi
 `;
 
@@ -288,6 +289,28 @@ test("landing queue and batches", { concurrency: true, timeout: 120_000 }, async
       if (recheck === "moved") assert.match(runs[1], /\| notes$/);
     });
   }
+
+  await t.test("runs the repo's CI before queuing and stops a change it fails", async () => {
+    const repo = makeRepo();
+    repo.branch("green", { "green.txt": "g" });
+    repo.branch("red", { "ci-red.txt": "r" });
+    repo.branch("local", { "ci-red-local.txt": "l" });
+    const extraEnv = { LAND_TEST_MODES: "preview all types ci" };
+
+    landed(await repo.land("green", { extraEnv }));
+    const red = await repo.land("red", { extraEnv });
+    // A landing that does not push runs no CI.
+    landed(await repo.land("local", { args: ["--no-push"], extraEnv }));
+
+    assert.notEqual(red.code, 0);
+    assert.match(red.out, /CI failed on this change/);
+    assert.ok(repo.onMain("green.txt") && !repo.onMain("ci-red.txt"));
+    assert.deepEqual(
+      repo.checks().map((line) => line.split(":")[0]),
+      ["ci green", "all green", "ci red", "all local"],
+    );
+    assert.deepEqual(repo.queueLeft(), []);
+  });
 
   await t.test("a rerun on a tree that passed its checks skips them", async () => {
     const repo = makeRepo();

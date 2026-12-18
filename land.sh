@@ -16,9 +16,11 @@
 #   scripts/land-checks.sh moved <target> <file>...
 #                                            # after the target moved and changed these
 #                                            # files the landing changes too
+#   scripts/land-checks.sh ci <target>       # the repo's CI on the change, before queuing
 #
-# `moved` is optional: a repo whose land-checks.sh answers `modes` with a list
-# naming it gets it, and any other gets `all` in its place. A tree that passed
+# `moved` and `ci` are optional: a repo whose land-checks.sh answers `modes`
+# with a list naming one gets it. Any other gets `all` in place of `moved`,
+# and no `ci` step. A tree that passed
 # `all` is recorded under the shared git dir, so a landing rerun on the same
 # tree does not check it again.
 #
@@ -118,6 +120,14 @@ fi
 # joins the queue, since a branch that lands in another's batch runs no checks
 # of its own.
 "$checks" preview "$target" || true
+
+# The repo's CI on the change, where its checks have a `ci` mode: only a change
+# CI passed goes on to the queue, and the wait runs alongside other landings'
+# rather than holding the queue. A branch taken into a batch later is not
+# checked by CI together with it. --no-push lands locally, so it skips this.
+if [[ "$push" == true ]] && "$checks" modes 2> /dev/null | grep -qw ci; then
+  "$checks" ci "$target" || fail "CI failed on this change; fix what is printed above, then rerun"
+fi
 
 # Changes no batch takes: a lockfile needs an install the landing's worktree
 # has not had, and a merge cannot be picked onto another branch.
