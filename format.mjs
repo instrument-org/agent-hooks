@@ -481,6 +481,28 @@ async function snapshotBeforeShell({ cwd, data }) {
   }
 }
 
+// Whether the command spells the file's path as seen from one of the
+// directories it runs in, or absolutely. A bare file name counts only from the
+// directory that holds the file: a parallel agent's `permissions/location.ts`
+// saved during a command that writes `routes/location.ts` is not this one's.
+function commandNamesFile(command, directories, filePath) {
+  const spellings = new Set([filePath]);
+  for (const directory of directories) {
+    const relativePath = path.relative(directory, filePath);
+    if (!relativePath.startsWith("..") && !path.isAbsolute(relativePath)) {
+      spellings.add(relativePath);
+    }
+  }
+  return [...spellings].some((spelling) => {
+    const slashed = spelling.replaceAll("\\", "/");
+    // Not the tail of a longer path or name.
+    const escaped = slashed.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?<![\\w./-])(?:\\./)?${escaped}(?![\\w])`).test(
+      command.replaceAll("\\", "/"),
+    );
+  });
+}
+
 async function recordShellEdits({ cwd, data }) {
   if (!data.session_id) {
     return;
@@ -502,9 +524,10 @@ async function recordShellEdits({ cwd, data }) {
   // during a long command never appears in this one's text.
   const command =
     typeof data.tool_input?.command === "string" ? data.tool_input.command : "";
+  const directories = shellDirectories(command, data.cwd ?? cwd);
   const changed = Object.entries(after)
     .filter(([filePath, mtime]) => before[filePath] !== mtime)
-    .filter(([filePath]) => command.includes(path.basename(filePath)))
+    .filter(([filePath]) => commandNamesFile(command, directories, filePath))
     .map(([filePath]) => filePath)
     .filter((filePath) => {
       const repoRoot = getCheckoutRoot(filePath);

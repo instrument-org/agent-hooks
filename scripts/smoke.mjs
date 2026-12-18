@@ -622,7 +622,7 @@ async function main() {
       cwd: repoRoot,
       hook_event_name: event,
       session_id: shellSession,
-      tool_input: { command: "cat > shell.ts" },
+      tool_input: { command: `cat > ${FIXTURE_DIR}/shell.ts` },
       tool_name: "Bash",
       tool_use_id: "toolu_smoke",
     });
@@ -660,6 +660,37 @@ async function main() {
       "a file the command does not name stays out, though it changed meanwhile",
       !neighborLedger.includes(neighbor) && read(neighbor) === UNFORMATTED_TS,
       `ledger: ${neighborLedger.trim()}`,
+    );
+
+    // Another agent saving a file of the same name in another folder while
+    // this command writes its own.
+    fs.mkdirSync(path.join(fixtureRoot, "routes"));
+    fs.mkdirSync(path.join(fixtureRoot, "permissions"));
+    const namesakePayload = (event) => ({
+      ...shellPayload(event),
+      tool_input: { command: `cat > ${FIXTURE_DIR}/routes/location.ts` },
+      tool_use_id: "toolu_smoke_namesake",
+    });
+    await runHook({
+      cwd: repoRoot,
+      hook,
+      payload: namesakePayload("PreToolUse"),
+    });
+    const ownLocation = fixture("routes/location.ts", UNFORMATTED_TS);
+    const namesake = fixture("permissions/location.ts", UNFORMATTED_TS);
+    await runHook({
+      cwd: repoRoot,
+      hook,
+      payload: namesakePayload("PostToolUse"),
+    });
+    const namesakeLedger = fs.existsSync(ledgerFile(shellSession))
+      ? read(ledgerFile(shellSession))
+      : "";
+    check(
+      "a file of the same name in another folder stays out",
+      namesakeLedger.includes(ownLocation) &&
+        !namesakeLedger.includes(namesake),
+      `ledger: ${namesakeLedger.trim()}`,
     );
 
     // A session in one checkout writing in another it cds into, the way an
