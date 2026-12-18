@@ -760,6 +760,31 @@ function packageTestProjects(packageDirectory) {
   }
 }
 
+// The package's gitignored folders, as vitest excludes. Vitest reads no
+// .gitignore, so a probe test an agent left in .tmp/ is related to whatever it
+// imports, and would run (calling whatever it calls) and fail the Stop of every
+// session that edits that code. It never lands, so it is never this check's.
+async function ignoredFolderExcludes(packageDirectory) {
+  const { stdout } = await execTool(
+    "git",
+    [
+      "ls-files",
+      "--others",
+      "--ignored",
+      "--exclude-standard",
+      "--directory",
+      "-z",
+      "--",
+      ".",
+    ],
+    { cwd: packageDirectory },
+  );
+  return stdout
+    .split("\0")
+    .filter((entry) => entry.endsWith("/"))
+    .flatMap((folder) => ["--exclude", `${folder}**`]);
+}
+
 function describeFailures(report, packageDirectory) {
   const lines = [];
   for (const file of report.testResults ?? []) {
@@ -835,6 +860,7 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
         "--passWithNoTests",
         "--maxWorkers=40%",
         ...packageTestProjects(packageDirectory),
+        ...(await ignoredFolderExcludes(packageDirectory)),
         "--reporter=json",
         `--outputFile=${outputFile}`,
       ],

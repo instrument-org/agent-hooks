@@ -34,7 +34,7 @@ Every recorded edit is appended to `<tmp>/instrument-agent-hooks/<session>.txt`.
 
 Files older than a week are pruned on each `Stop`.
 
-**Scratch.** `Stop` leaves out every file git ignores, such as a probe script in `.tmp/` or a `*.local/` note, since the turn made it for itself and it never lands. A tracked file under an ignored folder is still checked.
+**Scratch.** `Stop` leaves out every file git ignores, such as a probe script in `.tmp/` or a `*.local/` note, since the turn made it for itself and it never lands. A tracked file under an ignored folder is still checked. Vitest reads no `.gitignore`, so `vitest related` is also given each package's gitignored folders as excludes: a probe test left in `.tmp/` imports the code it probes, and would otherwise run, and fail, for every session that edits that code.
 
 ## Shell edits
 

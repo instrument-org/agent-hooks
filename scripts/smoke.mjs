@@ -591,6 +591,30 @@ async function main() {
       `got: ${passing.trim().slice(0, 300)}`,
     );
 
+    // An agent's probe in a gitignored folder imports the edited code too.
+    fs.writeFileSync(path.join(testPackage, ".gitignore"), "probes/\n");
+    fs.mkdirSync(path.join(testPackage, "probes"));
+    tested(
+      "probes/sound-probe.test.mjs",
+      `${vitestImport}import { answer } from "../sound.mjs";\nit("probes a paid service", () => { expect(answer).toBe(0); });\n`,
+    );
+    const probedSession = session("tests-probed");
+    seedLedger(probedSession, [sound]);
+    const probed = await runHook({
+      cwd: repoRoot,
+      hook,
+      payload: {
+        hook_event_name: "Stop",
+        session_id: probedSession,
+        stop_hook_active: false,
+      },
+    });
+    check(
+      "a gitignored test that imports an edit is not run",
+      !probed.includes("probes a paid service"),
+      `got: ${probed.trim().slice(0, 300)}`,
+    );
+
     console.log("\nShell edits");
     const shellSession = session("shell");
     const untouched = fixture("untouched.ts", UNFORMATTED_TS);
