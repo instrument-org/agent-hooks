@@ -29,6 +29,8 @@ exit 1
 
 `check-slots.sh` is what bounds landings, and any other heavy check a repo's hooks run, to a number at once across every checkout; source it and see its header.
 
+`check-slot.mjs` runs one command under such a limit, shared by every repo on the computer, for a check that sessions start themselves: `node check-slot.mjs types 2 tsc --noEmit`. A package script reaches it through a script of the consuming repo's own (`scripts/tsc.mjs`) that looks in the checkout's `node_modules`, then the primary checkout's, and runs the command alone when neither has it, so a worktree that has not installed since still checks its types.
+
 ## Updating
 
 1. Edit, verify with the scripts below, push, tag
@@ -40,7 +42,7 @@ exit 1
 Both scripts run against a real consuming repo (one with `node_modules` installed) and confine their fixtures to a temp directory inside it, removed on exit. Neither touches anything else, which matters because a consuming repo usually has work in progress.
 
 ```sh
-# land.sh's queue and batches, in throwaway repositories
+# land.sh's queue and batches, in throwaway repositories, and check-slot.mjs's slots
 node --test test/*.test.mjs
 
 # 28 behavioural assertions: what formats when, what is left alone,
