@@ -39,7 +39,7 @@ Files older than a week are pruned on each `Stop`.
 
 ## Shell edits
 
-An agent writes files from Bash as well as through Edit and Write: a heredoc, `sed -i`, a script. Nothing in a Bash event names those files, and before this they reached neither the immediate format nor the Stop sweep. So `PreToolUse` on Bash notes every changed or untracked file with its mtime, in the session's checkout and in each checkout the command `cd`s or `pushd`es into (with `~` and `$VAR` expanded), so a session in the primary checkout that edits its worktree from Bash is covered, (`git status`, about 25ms), and `PostToolUse` records each one whose mtime moved, or that became dirty, during the command, formatting it like an Edit. The two together add about 140ms to a Bash call, almost all of it Node starting twice.
+An agent writes files from Bash as well as through Edit and Write: a heredoc, `sed -i`, a script. Nothing in a Bash event names those files, and before this they reached neither the immediate format nor the Stop sweep. So `PreToolUse` on Bash notes every changed or untracked file with its mtime, in the session's checkout and in each checkout of the same repository the command `cd`s or `pushd`es into (with `~` and `$VAR` expanded), so a session in the primary checkout that edits its worktree from Bash is covered, (`git status`, about 25ms), and `PostToolUse` records each one whose mtime moved, or that became dirty, during the command, formatting it like an Edit. The two together add about 160ms to a Bash call, almost all of it Node starting twice.
 
 A file counts only when the command's text spells its path as seen from a directory the command runs in (the session's, or one it `cd`s into), or absolutely, so a bare name counts only in the folder that holds the file. A name alone was not enough: an agent writing `routes/location.ts` was handed a parallel agent's `permissions/location.ts`. Without that, a parallel agent that saved a file in the same checkout during a long command was taken for this session's work and handed back to it to fix, which happened within the first hour. A heredoc, `sed -i` and a script written inline all name what they write; a generator or a script file that writes paths it never names is missed, as is a command that reaches another checkout without a `cd` (`git -C`, an absolute path).
 
@@ -84,11 +84,19 @@ Batches are capped at 40 files to keep argv under `ARG_MAX`.
 
 ## Multi-root workspaces
 
-`getStopRoots` decides whether this session's Stop runs at all. When a workspace has several roots, only the alphabetically-first root's session does the work, so parallel sessions do not each repeat it. A root only qualifies if its `package.json` name is one of the known Instrument roots and it has a `.git` entry.
+`getStopRoots` decides whether this session's Stop runs at all. When a workspace has several roots, only the alphabetically-first root's session does the work, so parallel sessions do not each repeat it. A root only qualifies if its `package.json` name is one of the known Instrument roots, it has a `.git` entry, and it is a checkout of the hook's own repository.
 
 ## Checkout roots
 
 Each edited file is formatted and linted from its own checkout, the nearest directory with a `.git` entry (`getCheckoutRoot`), not from the session's working directory. A linked worktree nested in a checkout (`.claude/worktrees/<name>`) is a checkout of its own, and its root `.oxlintrc.json` sets options only a root config may (`options.typeAware`). Run from the outer checkout, oxlint reads that file as a nested config and refuses it, so a session that edited a worktree and then left it before Stop got a config error back as lint to fix. The same resolution keeps the PostToolUse oxfmt pass on the edited file's own tools.
+
+## Only the hook's own repository
+
+The hook acts only in the checkouts `git worktree list` names for the repository the hook is installed in: its primary checkout and its linked worktrees. An edit in any other folder, another Instrument repo included, is neither formatted nor checked, and nothing is run there.
+
+A folder's own contents can't be trusted to say what it is. An agent changes into an unpacked archive or a downloaded problem report, and a plain `git status` there runs the command its `.git/config` names for `core.fsmonitor`, before the person has approved the agent's command. One with our `package.json` name would also have its `scripts/turn-end.ts` run at `Stop`. So the list comes from our repository, and git is never started in a folder that isn't on it. A forged `.git` that points at our repository isn't on it either.
+
+In our own checkouts, the git commands that read the index run with `core.fsmonitor` and `core.hooksPath` turned off, and `git status` with every configured filter off too, since a branch can add the files those name. A file a filter would normalize can then show as changed when it isn't, which costs nothing here: only a file whose mtime moved during a command that names it is recorded.
 
 ## Verifying changes
 

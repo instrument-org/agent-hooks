@@ -250,9 +250,88 @@ function getCheckoutRoot(filePath) {
   return root ?? undefined;
 }
 
+// -------------------------------------------------------------------------
+// Own checkouts
+//
+// Git runs programs a repository's config names (core.fsmonitor, a filter, a
+// hook) for a plain `git status`, and the passes below run tools and scripts
+// out of the checkout they are given. A command can change into a folder
+// whose contents a stranger chose, an unpacked archive or a downloaded report,
+// so the hook acts only in the checkouts of the repository it is installed in.
+// Git lists those from that repository, and nothing is run or asked in any
+// other folder, whose own files could claim to be one of ours.
+// -------------------------------------------------------------------------
+
+let ownCheckouts = new Set();
+
+// One spelling per folder, past symlinks and, where the disk ignores it, case.
+function realPath(directory) {
+  try {
+    return fs.realpathSync.native(directory);
+  } catch {
+    return path.resolve(directory);
+  }
+}
+
+async function listOwnCheckouts() {
+  // The path the hook was started by. import.meta's is past the package's
+  // symlink, which may lead out of the repository.
+  const installedIn = getCheckoutRoot(process.argv[1]);
+  if (!installedIn) {
+    return new Set();
+  }
+  const { stdout } = await execTool(
+    "git",
+    ["worktree", "list", "--porcelain"],
+    { cwd: installedIn },
+  );
+  return new Set(
+    stdout
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("worktree "))
+      .map((line) => realPath(line.slice("worktree ".length))),
+  );
+}
+
+function isOwnCheckout(repoRoot) {
+  return ownCheckouts.has(realPath(repoRoot));
+}
+
+// Git arguments that keep a command which reads the index from starting the
+// checkout's fsmonitor or one of its hooks, which may be files a branch adds.
+const NO_HOOKS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+];
+
+// Environment that turns off every filter git's config defines, which
+// `git status` would run on a changed file.
+async function withoutFilters(repoRoot) {
+  const { stdout } = await execTool(
+    "git",
+    ["config", "--name-only", "-z", "--get-regexp", String.raw`^filter\.`],
+    { cwd: repoRoot },
+  );
+  const names = [...new Set(stdout.split("\0").filter(Boolean))];
+  const overrides = names.flatMap((name, index) => [
+    [`GIT_CONFIG_KEY_${index}`, name],
+    [
+      `GIT_CONFIG_VALUE_${index}`,
+      name.toLowerCase().endsWith(".required") ? "false" : "",
+    ],
+  ]);
+  return {
+    ...process.env,
+    ...Object.fromEntries(overrides),
+    GIT_CONFIG_COUNT: String(names.length),
+  };
+}
+
 // Group session-edit absolute paths by the checkout each belongs to, as paths
-// relative to it, dropping anything outside an Instrument checkout or since
-// deleted.
+// relative to it, dropping anything outside this repository's checkouts or
+// since deleted.
 function groupByCheckout(paths) {
   const groups = new Map();
   for (const filePath of paths) {
@@ -289,7 +368,8 @@ function isInstrumentRepoRoot(repoRoot) {
     );
     isRoot =
       INSTRUMENT_ROOT_NAMES.has(package_.name) &&
-      fs.existsSync(path.join(repoRoot, ".git"));
+      fs.existsSync(path.join(repoRoot, ".git")) &&
+      isOwnCheckout(repoRoot);
   } catch {
     isRoot = false;
   }
@@ -416,9 +496,9 @@ function takeLines(active) {
 // edit, formatted like an Edit. A file a parallel agent saves in the same
 // checkout during those seconds is not named by this command, so it stays
 // out of the ledger; a script that writes files it never names is missed.
-// The checkouts looked at are the session's and each one the command `cd`s
-// into, so a session in one checkout that edits a worktree from Bash still
-// formats and records what it wrote there.
+// The checkouts looked at are the session's and each one of the same
+// repository the command `cd`s into, so a session in one checkout that edits a
+// worktree from Bash still formats and records what it wrote there.
 // -------------------------------------------------------------------------
 
 function shellSnapshotFile(sessionId, toolUseId) {
@@ -430,19 +510,26 @@ function shellSnapshotFile(sessionId, toolUseId) {
 }
 
 // Every changed or untracked file in a checkout, by absolute path, with its
-// mtime; undefined when the directory is not in a git checkout.
-async function dirtyFiles(cwd) {
-  // From inside the directory, since the lookup starts at a path's parent.
-  const repoRoot = getCheckoutRoot(path.join(cwd, "_"));
-  if (!repoRoot) {
-    return undefined;
-  }
+// mtime; undefined when git cannot say.
+async function dirtyFiles(repoRoot) {
   let stdout;
   try {
     ({ stdout } = await execFileAsync(
       "git",
-      ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-      { cwd: repoRoot, maxBuffer: MAX_BUFFER },
+      [
+        ...NO_HOOKS,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        // Reading a submodule would run a git of its own there.
+        "--ignore-submodules=all",
+      ],
+      {
+        cwd: repoRoot,
+        env: await withoutFilters(repoRoot),
+        maxBuffer: MAX_BUFFER,
+      },
     ));
   } catch {
     return undefined;
@@ -503,15 +590,16 @@ function shellDirectories(command, cwd) {
   return directories;
 }
 
-// Dirty files across every checkout the command may write in, each checkout
-// read once.
+// Dirty files across every checkout of ours the command may write in, each
+// checkout read once.
 async function shellDirtyFiles({ cwd, data }) {
   const command =
     typeof data.tool_input?.command === "string" ? data.tool_input.command : "";
   const roots = new Set();
   for (const directory of shellDirectories(command, data.cwd ?? cwd)) {
+    // From inside the directory, since the lookup starts at a path's parent.
     const root = getCheckoutRoot(path.join(directory, "_"));
-    if (root) {
+    if (root && isOwnCheckout(root)) {
       roots.add(root);
     }
   }
@@ -901,6 +989,7 @@ async function ignoredFolderExcludes(packageDirectory) {
   const { stdout } = await execTool(
     "git",
     [
+      ...NO_HOOKS,
       "ls-files",
       "--others",
       "--ignored",
@@ -1282,7 +1371,7 @@ function readStdin() {
 async function dropIgnored(repoRoot, relativePaths) {
   const { stdout } = await execTool(
     "git",
-    ["check-ignore", "--", ...relativePaths],
+    [...NO_HOOKS, "check-ignore", "--", ...relativePaths],
     { cwd: repoRoot },
   );
   // Git may print a Windows path with forward slashes.
@@ -1446,7 +1535,11 @@ try {
 let result = "{}";
 try {
   const cwd = process.cwd();
-  const repoRoot = await getRepoRoot(cwd);
+  const [repoRoot, checkouts] = await Promise.all([
+    getRepoRoot(cwd),
+    listOwnCheckouts(),
+  ]);
+  ownCheckouts = checkouts;
   const eventName = normalizeEventName(data.hook_event_name);
 
   if (eventName === "Stop" || eventName === "SubagentStop") {

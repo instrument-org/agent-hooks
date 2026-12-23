@@ -7,7 +7,8 @@
 //   node scripts/smoke.mjs <path-to-consuming-repo> [--hook <format.mjs>]
 //
 // Fixtures live in a temp directory inside the target repo and are removed on
-// exit, including on failure. Nothing outside that directory is touched, which
+// exit, including on failure. Nothing outside that directory is touched but
+// git's list of worktrees, which has two of the fixtures while this runs. That
 // matters because a consuming repo usually has real work in progress.
 
 import { execFileSync, spawn } from "node:child_process";
@@ -118,7 +119,7 @@ function check(name, ok, detail = "") {
 }
 
 async function main() {
-  const { hook, repoRoot } = parseArguments(process.argv.slice(2));
+  const { hook: hookSource, repoRoot } = parseArguments(process.argv.slice(2));
 
   if (!repoRoot) {
     console.error("usage: node scripts/smoke.mjs <path-to-consuming-repo>");
@@ -147,9 +148,23 @@ async function main() {
 
   fs.rmSync(fixtureRoot, { force: true, recursive: true });
   fs.mkdirSync(fixtureRoot, { recursive: true });
+  // The hook acts only in the checkouts of the repository it is started from.
+  const hook = path.join(fixtureRoot, "format.mjs");
+  fs.symlinkSync(hookSource, hook);
+  const worktrees = [];
+  const addWorktree = (name) => {
+    const directory = path.join(fixtureRoot, name);
+    execFileSync(
+      "git",
+      ["worktree", "add", "--quiet", "--detach", "--no-checkout", directory],
+      { cwd: repoRoot },
+    );
+    worktrees.push(directory);
+    return directory;
+  };
 
   try {
-    console.log(`hook: ${hook}`);
+    console.log(`hook: ${hookSource}`);
     console.log(`repo: ${repoRoot}\n`);
 
     console.log("PostToolUse");
@@ -297,12 +312,7 @@ async function main() {
     // the outer checkout, which must not lint the worktree's files as its own.
     console.log("\nNested worktree");
     const worktreeSession = session("worktree");
-    const worktreeRoot = path.join(fixtureRoot, "worktree");
-    fs.mkdirSync(worktreeRoot);
-    fs.writeFileSync(
-      path.join(worktreeRoot, ".git"),
-      `gitdir: ${path.join(worktreeRoot, ".gitdir")}\n`,
-    );
+    const worktreeRoot = addWorktree("worktree");
     fs.copyFileSync(
       path.join(repoRoot, "package.json"),
       path.join(worktreeRoot, "package.json"),
@@ -853,9 +863,7 @@ async function main() {
 
     // A session in one checkout writing in another it cds into, the way an
     // agent edits its worktree from the primary checkout.
-    const otherCheckout = path.join(fixtureRoot, "other");
-    fs.mkdirSync(otherCheckout);
-    execFileSync("git", ["init", "-q"], { cwd: otherCheckout });
+    const otherCheckout = addWorktree("other");
     process.env.AGENT_HOOKS_SMOKE_OTHER = otherCheckout;
     const otherSession = session("shell-other-checkout");
     const otherPayload = (event) => ({
@@ -902,6 +910,11 @@ async function main() {
     });
     check("non-Instrument repo is a no-op", outside.trim() === "{}");
   } finally {
+    for (const directory of worktrees) {
+      execFileSync("git", ["worktree", "remove", "--force", directory], {
+        cwd: repoRoot,
+      });
+    }
     fs.rmSync(fixtureRoot, { force: true, recursive: true });
     for (const id of sessions) {
       clearLedger(id);

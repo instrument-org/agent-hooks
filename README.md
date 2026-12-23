@@ -41,10 +41,11 @@ exit 1
 
 ## Verifying a change
 
-Both scripts run against a real consuming repo (one with `node_modules` installed) and confine their fixtures to a temp directory inside it, removed on exit. Neither touches anything else, which matters because a consuming repo usually has work in progress.
+Both scripts run against a real consuming repo (one with `node_modules` installed) and confine their fixtures to a temp directory inside it, removed on exit. Neither touches anything else, apart from two temporary entries `smoke.mjs` adds to the repo's list of git worktrees, which matters because a consuming repo usually has work in progress.
 
 ```sh
-# land.sh's queue and batches, in throwaway repositories, and check-slot.mjs's slots
+# land.sh's queue and batches, in throwaway repositories, check-slot.mjs's slots,
+# and which checkouts format.mjs acts in
 node --test test/*.test.mjs
 
 # 42 behavioural assertions: what formats when, what is left alone,

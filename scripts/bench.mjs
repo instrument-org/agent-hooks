@@ -148,7 +148,6 @@ async function main() {
     process.exit(2);
   }
 
-  const hook = path.resolve(import.meta.dirname, "../format.mjs");
   const packageDirectories = findPackageDirectories(repoRoot);
   if (packageDirectories.length === 0) {
     console.error(
@@ -165,11 +164,13 @@ async function main() {
     path.join(directory, "bench.ts"),
   );
 
-  let baselineHook;
+  // The hook acts only in the checkouts of the repository it is started from.
+  const hook = path.join(fixtureDirectories[0], "format.mjs");
   try {
     for (const directory of fixtureDirectories) {
       fs.mkdirSync(directory, { recursive: true });
     }
+    fs.symlinkSync(path.resolve(import.meta.dirname, "../format.mjs"), hook);
 
     console.log(`repo:     ${repoRoot}`);
     console.log(
@@ -196,10 +197,7 @@ async function main() {
         console.error(`\ncould not read format.mjs from ${baseline}`);
         process.exit(2);
       }
-      baselineHook = path.join(
-        fs.mkdtempSync(path.join(os.tmpdir(), "agent-hooks-bench-")),
-        "format.mjs",
-      );
+      const baselineHook = path.join(fixtureDirectories[0], "baseline.mjs");
       fs.writeFileSync(baselineHook, source);
 
       const previous = await measure({
@@ -219,9 +217,6 @@ async function main() {
   } finally {
     for (const directory of fixtureDirectories) {
       fs.rmSync(directory, { force: true, recursive: true });
-    }
-    if (baselineHook) {
-      fs.rmSync(path.dirname(baselineHook), { force: true, recursive: true });
     }
     try {
       const ledgerDirectory = path.join(os.tmpdir(), "instrument-agent-hooks");
