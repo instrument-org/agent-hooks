@@ -366,7 +366,9 @@ async function main() {
     }
     check(
       "unfixable lint blocks Stop",
-      blockJson.decision === "block" && typeof blockJson.reason === "string",
+      blockJson.decision === "block" &&
+        typeof blockJson.reason === "string" &&
+        !blockJson.reason.includes("full report again"),
       `got: ${blocked.trim().slice(0, 300)}`,
     );
 
@@ -462,6 +464,11 @@ async function main() {
       subagentStop.includes('"block"') &&
         subagentStop.includes("subagent-bad.ts"),
       `got: ${subagentStop.trim().slice(0, 300)}`,
+    );
+    check(
+      "SubagentStop asks for the report again",
+      JSON.parse(subagentStop).reason?.includes("full report again"),
+      `got: ${subagentStop.trim().slice(-300)}`,
     );
 
     // The fixture directory is outside every knip entry, so any .ts file in it

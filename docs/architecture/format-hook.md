@@ -30,7 +30,7 @@ Every recorded edit is appended to `<tmp>/instrument-agent-hooks/<session>.txt`.
 
 **Repeated work.** `Stop` consumes the ledger by renaming it aside before reading, so each turn end processes only the edits made since the previous one instead of replaying the whole session. Edits arriving while a turn runs land in a fresh file and are picked up next time.
 
-**Subagents.** A subagent's hook payloads carry its parent's `session_id` and its own `agent_id`, so its edits go to `<session>.<agent>.txt` and are checked at its `SubagentStop`, which blocks the subagent the same way `Stop` blocks a turn. A shared ledger would have the parent's turn end, which an orchestrating session reaches each time a background task reports, check files a subagent is still writing, and the subagent would never hear about its own lint.
+**Subagents.** A subagent's hook payloads carry its parent's `session_id` and its own `agent_id`, so its edits go to `<session>.<agent>.txt` and are checked at its `SubagentStop`, which blocks the subagent the same way `Stop` blocks a turn. A shared ledger would have the parent's turn end, which an orchestrating session reaches each time a background task reports, check files a subagent is still writing, and the subagent would never hear about its own lint. The caller is handed only a subagent's last message, so the block also asks for the full report again; without that, a reply about the lint fix is all the caller sees.
 
 Files older than a week are pruned on each `Stop`.
 

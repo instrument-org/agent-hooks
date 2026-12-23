@@ -1244,6 +1244,11 @@ async function dropIgnored(repoRoot, relativePaths) {
   );
 }
 
+// The caller is handed a subagent's last message and nothing before it, so a
+// reply about these fixes alone would replace the report it stopped with.
+const REPEAT_REPORT =
+  "Whoever started you sees only your last message. After fixing this, end with your full report again, updated for the fixes, not only a note about them.";
+
 async function handleStop({ data, repoRoot }) {
   if (getStopRoots({ data, repoRoot }).length === 0) {
     return "{}";
@@ -1317,7 +1322,13 @@ async function handleStop({ data, repoRoot }) {
       ? JSON.stringify({ systemMessage: describeCut(found.cut) })
       : "{}";
   }
-  return JSON.stringify({ decision: "block", reason });
+  return JSON.stringify({
+    decision: "block",
+    reason:
+      data.hook_event_name === "SubagentStop"
+        ? `${reason}\n\n${REPEAT_REPORT}`
+        : reason,
+  });
 }
 
 async function handleEdit({ cwd, data, eventName }) {

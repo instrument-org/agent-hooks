@@ -45,7 +45,7 @@ Both scripts run against a real consuming repo (one with `node_modules` installe
 # land.sh's queue and batches, in throwaway repositories, and check-slot.mjs's slots
 node --test test/*.test.mjs
 
-# 37 behavioural assertions: what formats when, what is left alone,
+# 38 behavioural assertions: what formats when, what is left alone,
 # the parallel-agent scoping guarantee, nested worktrees, blocking,
 # related tests and their deadline, shell edits, and degenerate input
 node scripts/smoke.mjs <path-to-consuming-repo>
