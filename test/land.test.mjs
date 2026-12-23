@@ -290,6 +290,33 @@ test("landing queue and batches", { concurrency: true, timeout: 120_000 }, async
     });
   }
 
+  await t.test("installs a lockfile main changed before the checks, and only then", async () => {
+    const repo = makeRepo();
+    const bin = path.join(repo.root, "bin");
+    mkdirSync(bin);
+    writeFileSync(
+      path.join(bin, "pnpm"),
+      '#!/usr/bin/env bash\necho "pnpm $* in $(basename "$PWD")" >> "$LAND_TEST_LOG"\n',
+      { mode: 0o755 },
+    );
+    const extraEnv = { PATH: `${bin}:${process.env.PATH}` };
+    repo.branch("a", { "a.txt": "a\n" });
+    repo.branch("b", { "b.txt": "b\n" });
+    repo.commit(repo.main, { "pnpm-lock.yaml": "one\n" });
+
+    const a = await repo.land("a", { extraEnv });
+    assert.equal(a.code, 0, a.out);
+    const [first, second] = repo.checks();
+    assert.equal(first, "pnpm install --frozen-lockfile --reporter=silent in a");
+    assert.match(second, /^all a:/);
+
+    repo.git(path.join(repo.root, "b"), "rebase", "--quiet", "main");
+    repo.commit(repo.main, { "c.txt": "c\n" });
+    const b = await repo.land("b", { extraEnv });
+    assert.equal(b.code, 0, b.out);
+    assert.equal(repo.checks().filter((line) => line.startsWith("pnpm")).length, 1);
+  });
+
   await t.test("runs the repo's CI before queuing and stops a change it fails", async () => {
     const repo = makeRepo();
     repo.branch("green", { "green.txt": "g" });

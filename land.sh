@@ -340,6 +340,8 @@ dissolve_batch() {
 # under other hashes drop out of the rebase. checked_base is the target commit
 # the landing's checks run on.
 rebase_onto_target() {
+  local lockfile
+  lockfile=$(git rev-parse --quiet --verify HEAD:pnpm-lock.yaml || true)
   checked_base=$(git rev-parse "$target")
   if ! git rebase --quiet "$checked_base"; then
     if ((${#batch[@]} > 0)); then
@@ -352,6 +354,15 @@ rebase_onto_target() {
   # A rebase moves a submodule's pin without checking it out, which would leave
   # the worktree reading as changed and refuse the next run.
   git submodule update --quiet --init
+  # Nor does it install what the target's new lockfile adds, and the checks
+  # would fail on the missing packages. A worktree with no node_modules of its
+  # own uses the primary checkout's.
+  if [[ -d "$worktree_root/node_modules" &&
+    "$(git rev-parse --quiet --verify HEAD:pnpm-lock.yaml || true)" != "$lockfile" ]]; then
+    (cd "$worktree_root" && pnpm install --frozen-lockfile --reporter=silent) ||
+      fail "$target changed the lockfile, and pnpm install failed in $worktree_root; fix that, then rerun"
+    echo "land: installed $target's new lockfile in $worktree_root"
+  fi
 }
 rebase_onto_target
 own_tip=$(git rev-parse HEAD)
