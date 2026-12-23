@@ -7,8 +7,10 @@ Shared agent hook scripts for Instrument repos, consumed via GitHub dep. `agent-
 In `.claude/settings.json` and `.codex/hooks.json`, point hook commands at:
 
 ```
-d=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0; node "$(dirname "$d")/node_modules/@instrument-org/agent-hooks/format.mjs"
+d=$(git -C "${CLAUDE_PROJECT_DIR:-.}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0; node "$(dirname "$d")/node_modules/@instrument-org/agent-hooks/format.mjs"
 ```
+
+It asks from the project's folder rather than the one the session is in, which may be a stranger's: a repository unpacked inside the project would otherwise have its own `node_modules/@instrument-org/agent-hooks/format.mjs` run as the hook. Codex sets no `CLAUDE_PROJECT_DIR`, so there it asks from the session's folder. The same goes for any other hook a repo finds this way.
 
 The guard skips the hook when the session's folder is no longer a checkout, most often a worktree removed while a session was still in it; without it every hook after that fails on `/node_modules/...`. The common dir finds the primary checkout's `node_modules` from a worktree that has none of its own. Codex reads a hook's stdout as JSON, so there the skip is `|| { printf '{}'; exit 0; }`.
 
