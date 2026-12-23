@@ -47,10 +47,11 @@ function parseArguments(argv) {
 // be written AND the stream closed. Node's async execFile has no `input`
 // option: passing one is silently ignored, the hook then waits forever, and the
 // run hangs with no output. Drive stdin explicitly and time out loudly.
-function runHook({ cwd, hook, payload }) {
+function runHook({ cwd, env, hook, payload }) {
   return new Promise((resolve, reject) => {
     const child = spawn("node", [hook], {
       cwd,
+      env: { ...process.env, ...env },
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -613,6 +614,92 @@ async function main() {
       "a gitignored test that imports an edit is not run",
       !probed.includes("probes a paid service"),
       `got: ${probed.trim().slice(0, 300)}`,
+    );
+
+    // A run stopped at its deadline: one file done, one stopped partway. The
+    // stopped test has failed once and is on its retry, so it is undecided.
+    const stoppedStop = async (name, source) => {
+      const stoppedSession = session(name);
+      seedLedger(stoppedSession, [source]);
+      return JSON.parse(
+        await runHook({
+          cwd: repoRoot,
+          env: { RELATED_TESTS_DEADLINE_SECONDS: "8" },
+          hook,
+          payload: {
+            hook_event_name: "Stop",
+            session_id: stoppedSession,
+            stop_hook_active: false,
+          },
+        }),
+      );
+    };
+    const workerPidFile = path.join(testPackage, "worker.pid");
+    const neverEnds = `it("is still running", { retry: 1, timeout: 600_000 }, async ({ task }) => {
+  writeFileSync(${JSON.stringify(workerPidFile)}, String(process.pid));
+  if (!task.result.retryCount) throw new Error("first attempt");
+  await new Promise((resolve) => setTimeout(resolve, 500_000));
+});\n`;
+    const stoppedImport = `import { writeFileSync } from "node:fs";\n${vitestImport}`;
+    const half = tested("half.mjs", "export const answer = 41;\n");
+    tested(
+      "half-done.test.mjs",
+      `${vitestImport}import { answer } from "./half.mjs";\nit("finished in time", () => { expect(answer).toBe(42); });\n`,
+    );
+    tested(
+      "half-stopped.test.mjs",
+      `${stoppedImport}import { answer } from "./half.mjs";\nit("failed before the stop", () => { expect(answer).toBe(42); });\n${neverEnds}`,
+    );
+    const stopped = await stoppedStop("tests-stopped", half);
+    const stoppedReason = stopped.reason ?? "";
+    check(
+      "failures finished before the deadline block Stop",
+      stopped.decision === "block" &&
+        stoppedReason.includes("half-done.test.mjs > finished in time") &&
+        stoppedReason.includes(
+          "half-stopped.test.mjs > failed before the stop",
+        ),
+      `got: ${JSON.stringify(stopped).slice(0, 600)}`,
+    );
+    check(
+      "a report from a stopped run says it was stopped",
+      stoppedReason.includes("were stopped at the 8s deadline"),
+      `got: ${JSON.stringify(stopped).slice(0, 600)}`,
+    );
+    check(
+      "a test the deadline interrupted is not reported as failing",
+      stopped.decision === "block" &&
+        !stoppedReason.includes("is still running"),
+      `got: ${JSON.stringify(stopped).slice(0, 600)}`,
+    );
+
+    fs.rmSync(workerPidFile, { force: true });
+    const slow = tested("slow.mjs", "export const answer = 42;\n");
+    tested(
+      "slow.test.mjs",
+      `${stoppedImport}import { answer } from "./slow.mjs";\nit("holds", () => { expect(answer).toBe(42); });\n${neverEnds}`,
+    );
+    const undecided = await stoppedStop("tests-undecided", slow);
+    check(
+      "a stopped run with no failure is noted without blocking",
+      undecided.decision === undefined &&
+        undecided.systemMessage?.includes("were stopped at the 8s deadline"),
+      `got: ${JSON.stringify(undecided).slice(0, 600)}`,
+    );
+    const workerPid = Number(read(workerPidFile));
+    let workerAlive = true;
+    for (let tries = 0; workerAlive && tries < 40; tries += 1) {
+      try {
+        process.kill(workerPid, 0);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } catch {
+        workerAlive = false;
+      }
+    }
+    check(
+      "a stopped run leaves no test worker behind",
+      !workerAlive,
+      `pid ${workerPid} is still running`,
     );
 
     console.log("\nShell edits");

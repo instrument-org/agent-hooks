@@ -59,14 +59,16 @@ async function withProcessSlot(run) {
 
 // Tools signal findings with a non-zero exit, so a failure is expected rather
 // than exceptional: return the captured stdout instead of throwing.
-async function execTool(file, arguments_, options) {
+async function execTool(file, arguments_, options, onStart) {
   return withProcessSlot(async () => {
     try {
-      const { stdout } = await execFileAsync(file, arguments_, {
+      const run = execFileAsync(file, arguments_, {
         encoding: "utf8",
         maxBuffer: MAX_BUFFER,
         ...options,
       });
+      onStart?.(run.child);
+      const { stdout } = await run;
       return { ok: true, stdout: stdout ?? "" };
     } catch (error) {
       return {
@@ -75,6 +77,58 @@ async function execTool(file, arguments_, options) {
       };
     }
   });
+}
+
+// Every process below `pid`, which is none where there is no `ps`.
+async function listDescendants(pid) {
+  let stdout = "";
+  try {
+    ({ stdout } = await execFileAsync("ps", ["-A", "-o", "pid=,ppid="], {
+      timeout: 2000,
+    }));
+  } catch {
+    return [];
+  }
+  const children = new Map();
+  for (const line of stdout.trim().split("\n")) {
+    const [child, parent] = line.trim().split(/\s+/).map(Number);
+    children.set(parent, [...(children.get(parent) ?? []), child]);
+  }
+  const descendants = [pid];
+  for (const parent of descendants) {
+    descendants.push(...(children.get(parent) ?? []));
+  }
+  return descendants.slice(1);
+}
+
+// Runs a tool until `timeout`, then stops it and every process it started,
+// and returns whether it was stopped. Vitest 4's workers outlive a vitest that
+// is killed. They are ended only once it has exited, so that it never sees a
+// worker die and reports that as a failure.
+async function execToolUntil(file, arguments_, { timeout, ...options }) {
+  let descendants = [];
+  let stopped = false;
+  let timer;
+  await execTool(file, arguments_, options, (child) => {
+    timer = setTimeout(async () => {
+      descendants = await listDescendants(child.pid);
+      stopped = child.kill();
+      // A process holding these pipes open would keep the run from settling.
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, timeout);
+  });
+  clearTimeout(timer);
+  if (stopped) {
+    for (const pid of descendants) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+  return stopped;
 }
 
 // -------------------------------------------------------------------------
@@ -757,11 +811,18 @@ async function runKnip(repoRoot, relativePaths) {
 // that only hoists the binary would crawl every test in the tree without the
 // aliases each package's config sets up; the projects its `test:ci`
 // names are the ones run, so a browser project kept out of CI stays out here.
-// The whole pass shares one deadline, and a package that runs past it says
-// nothing: a hook that stalls a turn on a slow suite costs more than CI
-// catching the break. Workers are capped the way CI caps them, since other
+// The whole pass shares one deadline, since a hook that stalls a turn on a slow
+// suite costs more than CI catching the break. A package stopped there reports
+// the failures it had finished and is named in `cut`, as is one that never got
+// to start. Workers are capped the way CI caps them, since other
 // agents are usually working in the same checkout.
-const RELATED_TESTS_DEADLINE_MS = 60_000;
+const RELATED_TESTS_DEADLINE_SECONDS = Number(
+  process.env.RELATED_TESTS_DEADLINE_SECONDS ?? 60,
+);
+const FINISHED_FAILURES_REPORTER = path.join(
+  import.meta.dirname,
+  "finished-failures-reporter.mjs",
+);
 const VITEST_CONFIGS = ["ts", "mts", "js", "mjs"].map(
   (extension) => `vitest.config.${extension}`,
 );
@@ -837,6 +898,26 @@ function firstLines(message = "", count = 6) {
   return message.trim().split("\n").slice(0, count).join("\n  ");
 }
 
+// The failures a stopped run had finished, one JSON line each, as a report
+// describeFailures reads. A last line the stop cut in half is dropped.
+function readFinishedFailures(file) {
+  let lines = [];
+  try {
+    lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean);
+  } catch {
+    // Nothing had failed.
+  }
+  return {
+    testResults: lines.flatMap((line) => {
+      try {
+        return [JSON.parse(line)];
+      } catch {
+        return [];
+      }
+    }),
+  };
+}
+
 async function runRelatedTests(repoRoot, relativePaths, times = {}) {
   const byPackage = new Map();
   for (const file of relativePaths.filter((file) => LINT_EXT.test(file))) {
@@ -858,23 +939,26 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
     byPackage.set(packageDirectory, files);
   }
 
-  const deadline = Date.now() + RELATED_TESTS_DEADLINE_MS;
+  const deadline = Date.now() + RELATED_TESTS_DEADLINE_SECONDS * 1000;
   const sections = [];
+  const cut = [];
   // One package at a time: each run already spreads across workers, and two
   // suites at once on a shared checkout is what the worker cap is there to avoid.
   for (const [packageDirectory, files] of byPackage) {
+    const packageName = path.relative(repoRoot, packageDirectory) || ".";
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
-      times.cut = 1;
-      break;
+      cut.push(packageName);
+      continue;
     }
     const outputFile = path.join(
       os.tmpdir(),
       "instrument-agent-hooks",
       `vitest-${process.pid}-${sections.length}-${Date.now()}.json`,
     );
+    const finishedFailuresFile = `${outputFile}l`;
     fs.mkdirSync(path.dirname(outputFile), { recursive: true });
-    await execTool(
+    const stopped = await execToolUntil(
       path.join(packageDirectory, "node_modules/.bin/vitest"),
       [
         "related",
@@ -885,36 +969,48 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
         ...packageTestProjects(packageDirectory),
         ...(await ignoredFolderExcludes(packageDirectory)),
         "--reporter=json",
+        `--reporter=${FINISHED_FAILURES_REPORTER}`,
         `--outputFile=${outputFile}`,
       ],
       {
         cwd: packageDirectory,
-        env: { ...process.env, CI: "true" },
+        env: {
+          ...process.env,
+          CI: "true",
+          FINISHED_FAILURES_FILE: finishedFailuresFile,
+        },
         timeout: remaining,
       },
     );
     // vitest exits non-zero on a failed test, so only a report that parses
-    // counts. A run killed at the deadline, or one that crashed on its own
-    // config, leaves none and is not the agent's to fix.
+    // counts. A run stopped at the deadline leaves none, and what it had
+    // finished is read instead. One that crashed on its own config leaves none
+    // either and is not the agent's to fix.
     let report;
     try {
       report = JSON.parse(fs.readFileSync(outputFile, "utf8"));
     } catch {
-      if (Date.now() >= deadline) {
-        times.cut = 1;
+      if (!stopped) {
+        continue;
       }
-      continue;
+      cut.push(packageName);
+      report = readFinishedFailures(finishedFailuresFile);
     } finally {
       fs.rmSync(outputFile, { force: true });
+      fs.rmSync(finishedFailuresFile, { force: true });
     }
     const failures = describeFailures(report, packageDirectory);
     if (failures.length > 0) {
-      sections.push(
-        `${path.relative(repoRoot, packageDirectory) || "."}:\n${failures.join("\n")}`,
-      );
+      sections.push(`${packageName}:\n${failures.join("\n")}`);
     }
   }
-  return sections.length > 0 ? `${sections.join("\n\n")}\n` : "";
+  if (cut.length > 0) {
+    times.cut = 1;
+  }
+  return {
+    cut,
+    tests: sections.length > 0 ? `${sections.join("\n\n")}\n` : "",
+  };
 }
 
 // -------------------------------------------------------------------------
@@ -936,15 +1032,16 @@ function snapshotMtimes(repoRoot, relativePaths) {
   return mtimes;
 }
 
-// Returns whatever oxlint could not fix, what knip finds unused, and which
-// related tests fail, when `report` is set.
+// Returns whatever oxlint could not fix, what knip finds unused, which related
+// tests fail, and the packages whose tests ran out of time, when `report` is
+// set.
 async function formatFiles(
   repoRoot,
   relativePaths,
   { report = false, times = {} } = {},
 ) {
   if (relativePaths.length === 0 || !isInstrumentRepoRoot(repoRoot)) {
-    return { lint: "", tests: "", unused: "" };
+    return { cut: [], lint: "", tests: "", unused: "" };
   }
 
   // Spelling first, so every pass below sees corrected text. Unfiltered by
@@ -989,16 +1086,16 @@ async function formatFiles(
   // import can be what leaves an export unused, and the tests should see the
   // code that will be committed. The two read and never write, so they run
   // side by side.
-  const [unused, tests] = report
+  const [unused, { cut, tests }] = report
     ? await Promise.all([
         timed(times, "knip", () => runKnip(repoRoot, relativePaths)),
         timed(times, "tests", () =>
           runRelatedTests(repoRoot, relativePaths, times),
         ),
       ])
-    : ["", ""];
+    : ["", { cut: [], tests: "" }];
 
-  return { lint: lintReport, tests, unused };
+  return { cut, lint: lintReport, tests, unused };
 }
 
 // A checkout's own end-of-turn checks: `scripts/turn-end.ts`, when it has one,
@@ -1053,7 +1150,14 @@ function truncate(report) {
     : body;
 }
 
-function buildReason({ lint, tests, turnEnd, unused }) {
+// Says that silence about these packages' tests is not a pass.
+function describeCut(packages) {
+  return packages.length > 0
+    ? `Related tests in ${packages.join(", ")} were stopped at the ${RELATED_TESTS_DEADLINE_SECONDS}s deadline before all had finished. Treat the unfinished ones as not run, not as passing; CI runs them all.`
+    : "";
+}
+
+function buildReason({ cut, lint, tests, turnEnd, unused }) {
   const sections = [];
   if (lint.trim()) {
     sections.push(
@@ -1074,6 +1178,9 @@ function buildReason({ lint, tests, turnEnd, unused }) {
     sections.push(
       `The repo's own end-of-turn checks (scripts/turn-end.ts) found these in what you changed, which would fail at landing. Fix them before finishing:\n\n${truncate(turnEnd)}`,
     );
+  }
+  if (sections.length > 0 && cut.length > 0) {
+    sections.push(describeCut(cut));
   }
   return sections.join("\n\n");
 }
@@ -1164,7 +1271,7 @@ async function handleStop({ data, repoRoot }) {
   // A checkout's own checks go around the shared ones: what an edit made
   // stale is written again before the related tests read it, and the rest run
   // over the code as the fixes left it.
-  const found = { lint: "", tests: "", turnEnd: "", unused: "" };
+  const found = { cut: [], lint: "", tests: "", turnEnd: "", unused: "" };
   for (const group of groupByCheckout(editedPaths)) {
     const root = group.repoRoot;
     const relativePaths = await dropIgnored(root, group.relativePaths);
@@ -1176,10 +1283,12 @@ async function handleStop({ data, repoRoot }) {
     const regenerated = await timed(times, "regenerate", () =>
       runTurnEnd(root, relativePaths, { regenerate: true }),
     );
-    const { lint, tests, unused } = await formatFiles(root, relativePaths, {
-      report: shouldReport,
-      times,
-    });
+    const { cut, lint, tests, unused } = await formatFiles(
+      root,
+      relativePaths,
+      { report: shouldReport, times },
+    );
+    found.cut.push(...cut);
     found.lint += lint;
     found.tests += tests;
     found.unused += unused;
@@ -1201,7 +1310,12 @@ async function handleStop({ data, repoRoot }) {
 
   const reason = buildReason(found);
   if (!reason) {
-    return "{}";
+    // Everything a Stop hook can say to the agent, additionalContext included,
+    // starts another turn, which a run cut short with no failure is not worth.
+    // systemMessage ends the turn and shows the person the note.
+    return found.cut.length > 0
+      ? JSON.stringify({ systemMessage: describeCut(found.cut) })
+      : "{}";
   }
   return JSON.stringify({ decision: "block", reason });
 }
