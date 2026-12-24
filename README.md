@@ -12,6 +12,8 @@ d=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
 
 The guard skips the hook when the session's folder is no longer a checkout, most often a worktree removed while a session was still in it; without it every hook after that fails on `/node_modules/...`. The common dir finds the primary checkout's `node_modules` from a worktree that has none of its own. Codex reads a hook's stdout as JSON, so there the skip is `|| { printf '{}'; exit 0; }`.
 
+Claude Code runs it on `PreToolUse` (`Bash`), `PostToolUse` (`Edit|Write|Bash`), `UserPromptSubmit`, `Stop` and `SubagentStop`; `docs/architecture/format-hook.md` says what each does.
+
 ## Landing
 
 `land.sh` lands a linked worktree on its target branch: rebase, check, fast-forward, push, remove the worktree. Landings take turns through a queue under the shared git dir, and the one whose turn it is takes the branches waiting behind it into a batch it checks once; a batch that fails lands each branch alone. Its header has the details and options.
@@ -45,7 +47,7 @@ Both scripts run against a real consuming repo (one with `node_modules` installe
 # land.sh's queue and batches, in throwaway repositories, and check-slot.mjs's slots
 node --test test/*.test.mjs
 
-# 38 behavioural assertions: what formats when, what is left alone,
+# 42 behavioural assertions: what formats when, what is left alone,
 # the parallel-agent scoping guarantee, nested worktrees, blocking,
 # related tests and their deadline, shell edits, and degenerate input
 node scripts/smoke.mjs <path-to-consuming-repo>

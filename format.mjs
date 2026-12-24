@@ -368,10 +368,11 @@ function recordSessionEdit(sessionId, absolutePath) {
 }
 
 function takeSessionEdits(sessionId) {
-  if (!sessionId) {
-    return [];
-  }
-  const active = sessionEditsFile(sessionId);
+  return sessionId ? takeLines(sessionEditsFile(sessionId)) : [];
+}
+
+// Reads a file's distinct lines and removes it.
+function takeLines(active) {
   const pending = `${active}.pending`;
 
   // Rotate first so edits arriving while this turn runs land in a fresh file
@@ -594,6 +595,54 @@ async function recordShellEdits({ cwd, data }) {
   for (const filePath of changed) {
     recordSessionEdit(ledgerId(data), filePath);
   }
+}
+
+// -------------------------------------------------------------------------
+// Tests stopped at the deadline
+//
+// Everything a Stop hook can say to the agent, additionalContext included,
+// starts another turn, which a run cut short with no failure is not worth. The
+// packages wait in a file keyed by session instead, and reach the agent with
+// its next prompt or shell command, whichever comes first. A subagent's go to
+// the session that started it, which is the one that lands or pushes the work.
+// -------------------------------------------------------------------------
+
+function stoppedTestsFile(sessionId) {
+  return path.join(
+    os.tmpdir(),
+    "instrument-agent-hooks",
+    `${sessionId}.stopped-tests`,
+  );
+}
+
+function recordStoppedTests(sessionId, packages) {
+  if (!sessionId || packages.length === 0) {
+    return;
+  }
+  try {
+    const file = stoppedTestsFile(sessionId);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${packages.join("\n")}\n`);
+  } catch {
+    // Best effort: the person still sees the note on screen.
+  }
+}
+
+// The hook output that tells the agent, or "{}" when nothing is waiting.
+function takeStoppedTestsNote(data) {
+  if (!data.session_id || data.agent_id) {
+    return "{}";
+  }
+  const packages = takeLines(stoppedTestsFile(data.session_id));
+  if (packages.length === 0) {
+    return "{}";
+  }
+  return JSON.stringify({
+    hookSpecificOutput: {
+      additionalContext: `When you or a subagent of yours last finished, the related tests in ${packages.join(", ")} were stopped at the ${RELATED_TESTS_DEADLINE_SECONDS}s deadline before all had finished. Treat the unfinished ones as not run, not as passing. A landing script runs them again; before pushing to main any other way, run the ones your change affects.`,
+      hookEventName: data.hook_event_name,
+    },
+  });
 }
 
 // Delete session-edit files older than a week so /tmp does not accumulate.
@@ -1314,9 +1363,11 @@ async function handleStop({ data, repoRoot }) {
   }
 
   const reason = buildReason(found);
+  // A blocked agent reads about its stopped tests in the reason.
+  if (!reason || data.hook_event_name === "SubagentStop") {
+    recordStoppedTests(data.session_id, found.cut);
+  }
   if (!reason) {
-    // Everything a Stop hook can say to the agent, additionalContext included,
-    // starts another turn, which a run cut short with no failure is not worth.
     // systemMessage ends the turn and shows the person the note.
     return found.cut.length > 0
       ? JSON.stringify({ systemMessage: describeCut(found.cut) })
@@ -1402,6 +1453,12 @@ try {
     result = await handleStop({ data, repoRoot });
   } else {
     await handleEdit({ cwd, data, eventName });
+    if (
+      eventName === "UserPromptSubmit" ||
+      (eventName === "PreToolUse" && data.tool_name === "Bash")
+    ) {
+      result = takeStoppedTestsNote(data);
+    }
   }
 } catch (error) {
   console.error("[format-hook]", error?.message ?? error);

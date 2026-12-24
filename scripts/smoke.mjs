@@ -100,12 +100,10 @@ function seedLedger(sessionId, absolutePaths) {
 }
 
 function clearLedger(sessionId) {
-  for (const suffix of ["", ".pending"]) {
-    try {
-      fs.unlinkSync(`${ledgerFile(sessionId)}${suffix}`);
-    } catch {
-      // Already gone.
-    }
+  const stoppedTests = ledgerFile(sessionId).replace(/txt$/, "stopped-tests");
+  for (const file of [ledgerFile(sessionId), stoppedTests]) {
+    fs.rmSync(file, { force: true });
+    fs.rmSync(`${file}.pending`, { force: true });
   }
 }
 
@@ -693,6 +691,72 @@ async function main() {
         undecided.systemMessage?.includes("were stopped at the 8s deadline"),
       `got: ${JSON.stringify(undecided).slice(0, 600)}`,
     );
+    const promptPayload = {
+      hook_event_name: "UserPromptSubmit",
+      session_id: session("tests-undecided"),
+    };
+    const shellCall = {
+      cwd: repoRoot,
+      hook_event_name: "PreToolUse",
+      tool_input: { command: "true" },
+      tool_name: "Bash",
+      tool_use_id: "toolu_smoke_note",
+    };
+    const contextOf = async (payload) =>
+      JSON.parse(await runHook({ cwd: repoRoot, hook, payload }))
+        .hookSpecificOutput;
+    const noted = await contextOf(promptPayload);
+    check(
+      "the next prompt tells the agent its tests were stopped",
+      noted?.hookEventName === "UserPromptSubmit" &&
+        noted.additionalContext.includes(`${FIXTURE_DIR}/`),
+      `got: ${JSON.stringify(noted)}`,
+    );
+    check(
+      "the agent is told once",
+      (await contextOf(promptPayload)) === undefined,
+    );
+    const toldInReason = await contextOf({
+      ...promptPayload,
+      session_id: session("tests-stopped"),
+    });
+    check(
+      "an agent told in a block is not told again",
+      toldInReason === undefined,
+      `got: ${JSON.stringify(toldInReason)}`,
+    );
+
+    // A blocked subagent hears about it in the reason, which the
+    // session that started it never sees.
+    const starterSession = session("tests-stopped-starter");
+    sessions.add(`${starterSession}.sub`);
+    seedLedger(`${starterSession}.sub`, [half]);
+    await runHook({
+      cwd: repoRoot,
+      env: { RELATED_TESTS_DEADLINE_SECONDS: "8" },
+      hook,
+      payload: {
+        agent_id: "sub",
+        hook_event_name: "SubagentStop",
+        session_id: starterSession,
+        stop_hook_active: false,
+      },
+    });
+    const toSubagent = await contextOf({
+      ...shellCall,
+      agent_id: "other",
+      session_id: starterSession,
+    });
+    const toStarter = await contextOf({
+      ...shellCall,
+      session_id: starterSession,
+    });
+    check(
+      "a subagent's stopped tests reach the session that started it, at its next command",
+      toSubagent === undefined && toStarter?.hookEventName === "PreToolUse",
+      `subagent: ${JSON.stringify(toSubagent)}, starter: ${JSON.stringify(toStarter)}`,
+    );
+
     const workerPid = Number(read(workerPidFile));
     let workerAlive = true;
     for (let tries = 0; workerAlive && tries < 40; tries += 1) {
