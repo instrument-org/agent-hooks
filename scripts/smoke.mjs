@@ -717,8 +717,37 @@ async function main() {
         narrowed.reason.includes("wide holds") &&
         narrowed.reason.includes("wide-order holds") &&
         !narrowed.reason.includes("unrelated-name holds") &&
-        narrowed.reason.includes("3 test files import the edits"),
+        narrowed.reason.includes("3 test files import the edits") &&
+        narrowed.reason.includes("only the 2 named after an edited file ran"),
       `got: ${JSON.stringify(narrowed).slice(0, 900)}`,
+    );
+
+    const base = tested("base.mjs", "export const answer = 41;\n");
+    for (const name of ["first-user", "second-user"]) {
+      tested(
+        `${name}.test.mjs`,
+        `${vitestImport}import { answer } from "./base.mjs";\nit("${name} holds", () => { expect(answer).toBe(42); });\n`,
+      );
+    }
+    const baseSession = session("tests-base");
+    seedLedger(baseSession, [base]);
+    const noneNamed = JSON.parse(
+      await runHook({
+        cwd: repoRoot,
+        env: { RELATED_TESTS_MAX_FILES: "1" },
+        hook,
+        payload: {
+          hook_event_name: "Stop",
+          session_id: baseSession,
+          stop_hook_active: false,
+        },
+      }),
+    );
+    check(
+      "past the file limit with no test named after an edit, the note says none ran",
+      noneNamed.decision === undefined &&
+        noneNamed.systemMessage?.includes("so none ran"),
+      `got: ${JSON.stringify(noneNamed).slice(0, 600)}`,
     );
 
     fs.rmSync(workerPidFile, { force: true });

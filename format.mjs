@@ -1194,10 +1194,10 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
     fs.rmSync(tooManyFile, { force: true });
     if (tooMany.length > 0) {
       times.narrowed = tooMany.length;
-      cut.push(
-        `${packageName} (${tooMany.length} test files import the edits, so only those named after an edited file ran)`,
-      );
       const named = tooMany.filter((file) => isNamedAfter(file, files));
+      cut.push(
+        `${packageName} (${tooMany.length} test files import the edits, too many to run here, so ${named.length > 0 ? `only the ${named.length} named after an edited file ran` : "none ran"})`,
+      );
       if (named.length === 0) {
         continue;
       }
