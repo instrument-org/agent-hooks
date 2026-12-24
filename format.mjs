@@ -137,7 +137,8 @@ async function execToolUntil(file, arguments_, { timeout, ...options }) {
 // Each Stop appends one line per checkout to stop-timings.log in that
 // checkout's shared git dir: how long each step took, in milliseconds, so a
 // slow turn end says where its time went. `cut` marks related tests stopped
-// at their deadline. Knip and the related tests run side by side, so their
+// at their deadline, and `narrowed` how many there were when that was too many
+// to run them all. Knip and the related tests run side by side, so their
 // times overlap and add up to more than the total.
 // -------------------------------------------------------------------------
 
@@ -969,11 +970,18 @@ async function runKnip(repoRoot, relativePaths) {
 // The whole pass shares one deadline, since a hook that stalls a turn on a slow
 // suite costs more than CI catching the break. A package stopped there reports
 // the failures it had finished and is named in `cut`, as is one that never got
-// to start. Workers are capped the way CI caps them, since other
-// agents are usually working in the same checkout.
+// to start. An edit that more than RELATED_TESTS_MAX_FILES test files import
+// would run into the deadline with most of its work wasted, so there only the
+// test files named after an edited file run, and `cut` says so. Workers are
+// capped the way CI caps them, since other agents are usually working in the
+// same checkout.
 const RELATED_TESTS_DEADLINE_SECONDS = Number(
   process.env.RELATED_TESTS_DEADLINE_SECONDS ?? 60,
 );
+const RELATED_TESTS_MAX_FILES = Number(
+  process.env.RELATED_TESTS_MAX_FILES ?? 100,
+);
+const STOPPED = `stopped at the ${RELATED_TESTS_DEADLINE_SECONDS}s deadline`;
 const FINISHED_FAILURES_REPORTER = path.join(
   import.meta.dirname,
   "finished-failures-reporter.mjs",
@@ -1093,6 +1101,23 @@ function readFinishedFailures(file) {
   };
 }
 
+// Whether a test file is an edited file or named after one in its own folder:
+// `chat.test.ts` and `chat-order.test.ts` for `chat.ts`.
+function isNamedAfter(testFile, edited) {
+  return edited.some((file) => {
+    if (file === testFile) {
+      return true;
+    }
+    const { dir, name } = path.parse(file);
+    const rest = path.basename(testFile).slice(name.length);
+    return (
+      path.dirname(testFile) === dir &&
+      path.basename(testFile).startsWith(name) &&
+      /^[-.]/.test(rest)
+    );
+  });
+}
+
 async function runRelatedTests(repoRoot, relativePaths, times = {}) {
   const byPackage = new Map();
   for (const file of relativePaths.filter((file) => LINT_EXT.test(file))) {
@@ -1124,7 +1149,8 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
     const packageName = path.relative(repoRoot, packageDirectory) || ".";
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
-      cut.push(packageName);
+      cut.push(`${packageName} (${STOPPED})`);
+      times.cut = 1;
       continue;
     }
     const outputFile = path.join(
@@ -1133,31 +1159,50 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
       `vitest-${process.pid}-${sections.length}-${Date.now()}.json`,
     );
     const finishedFailuresFile = `${outputFile}l`;
+    const tooManyFile = `${outputFile}.too-many`;
     fs.mkdirSync(path.dirname(outputFile), { recursive: true });
-    const stopped = await execToolUntil(
-      path.join(packageDirectory, "node_modules/.bin/vitest"),
-      [
-        "related",
-        ...files,
-        "--run",
-        "--passWithNoTests",
-        "--maxWorkers=40%",
-        ...packageTestProjects(packageDirectory),
-        ...(await ignoredFolderExcludes(packageDirectory)),
-        "--reporter=json",
-        `--reporter=${FINISHED_FAILURES_REPORTER}`,
-        `--outputFile=${outputFile}`,
-      ],
-      {
-        cwd: packageDirectory,
-        env: {
-          ...process.env,
-          CI: "true",
-          FINISHED_FAILURES_FILE: finishedFailuresFile,
+    const options = [
+      "--run",
+      "--passWithNoTests",
+      "--maxWorkers=40%",
+      ...packageTestProjects(packageDirectory),
+      ...(await ignoredFolderExcludes(packageDirectory)),
+      "--reporter=json",
+      `--reporter=${FINISHED_FAILURES_REPORTER}`,
+      `--outputFile=${outputFile}`,
+    ];
+    const runVitest = (args, env) =>
+      execToolUntil(
+        path.join(packageDirectory, "node_modules/.bin/vitest"),
+        [...args, ...options],
+        {
+          cwd: packageDirectory,
+          env: {
+            ...process.env,
+            CI: "true",
+            FINISHED_FAILURES_FILE: finishedFailuresFile,
+            ...env,
+          },
+          timeout: Math.max(deadline - Date.now(), 1),
         },
-        timeout: remaining,
-      },
-    );
+      );
+    let stopped = await runVitest(["related", ...files], {
+      RELATED_TESTS_MAX_FILES: String(RELATED_TESTS_MAX_FILES),
+      TOO_MANY_TESTS_FILE: tooManyFile,
+    });
+    const tooMany = readLines(tooManyFile);
+    fs.rmSync(tooManyFile, { force: true });
+    if (tooMany.length > 0) {
+      times.narrowed = tooMany.length;
+      cut.push(
+        `${packageName} (${tooMany.length} test files import the edits, so only those named after an edited file ran)`,
+      );
+      const named = tooMany.filter((file) => isNamedAfter(file, files));
+      if (named.length === 0) {
+        continue;
+      }
+      stopped = await runVitest(named);
+    }
     // vitest exits non-zero on a failed test, so only a report that parses
     // counts. A run stopped at the deadline leaves none, and what it had
     // finished is read instead. One that crashed on its own config leaves none
@@ -1169,7 +1214,8 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
       if (!stopped) {
         continue;
       }
-      cut.push(packageName);
+      cut.push(`${packageName} (${STOPPED})`);
+      times.cut = 1;
       report = readFinishedFailures(finishedFailuresFile);
     } finally {
       fs.rmSync(outputFile, { force: true });
@@ -1185,9 +1231,6 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
     if (failures.length > 0) {
       sections.push(`${packageName}:\n${failures.join("\n")}`);
     }
-  }
-  if (cut.length > 0) {
-    times.cut = 1;
   }
   if (timedOut.length > 0) {
     times["timed-out"] = timedOut.length;
@@ -1341,7 +1384,7 @@ function describeUnfinished({ cut, timedOut }) {
   const sentences = [];
   if (cut.length > 0) {
     sentences.push(
-      `Related tests in ${cut.join(", ")} were stopped at the ${RELATED_TESTS_DEADLINE_SECONDS}s deadline before all had finished.`,
+      `Not all related tests ran in ${cut.join("; ")}.`,
     );
   }
   if (timedOut.length > 0) {
@@ -1352,7 +1395,7 @@ function describeUnfinished({ cut, timedOut }) {
   }
   if (sentences.length > 0) {
     sentences.push(
-      "Treat the unfinished ones as not run, not as passing or failing.",
+      "Treat what did not run or finish as not run, not as passing or failing.",
     );
   }
   return sentences.join(" ");

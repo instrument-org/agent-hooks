@@ -678,7 +678,7 @@ async function main() {
     );
     check(
       "a report from a stopped run says it was stopped",
-      stoppedReason.includes("were stopped at the 8s deadline"),
+      stoppedReason.includes("stopped at the 8s deadline"),
       `got: ${JSON.stringify(stopped).slice(0, 600)}`,
     );
     check(
@@ -686,6 +686,39 @@ async function main() {
       stopped.decision === "block" &&
         !stoppedReason.includes("is still running"),
       `got: ${JSON.stringify(stopped).slice(0, 600)}`,
+    );
+
+    // More test files than the limit import the edit: only the one named after
+    // it runs, though the other would fail too.
+    const wide = tested("wide.mjs", "export const answer = 41;\n");
+    for (const name of ["wide", "wide-order", "unrelated-name"]) {
+      tested(
+        `${name}.test.mjs`,
+        `${vitestImport}import { answer } from "./wide.mjs";\nit("${name} holds", () => { expect(answer).toBe(42); });\n`,
+      );
+    }
+    const wideSession = session("tests-wide");
+    seedLedger(wideSession, [wide]);
+    const narrowed = JSON.parse(
+      await runHook({
+        cwd: repoRoot,
+        env: { RELATED_TESTS_MAX_FILES: "2" },
+        hook,
+        payload: {
+          hook_event_name: "Stop",
+          session_id: wideSession,
+          stop_hook_active: false,
+        },
+      }),
+    );
+    check(
+      "past the file limit only the tests named after an edit run, and the report says so",
+      narrowed.decision === "block" &&
+        narrowed.reason.includes("wide holds") &&
+        narrowed.reason.includes("wide-order holds") &&
+        !narrowed.reason.includes("unrelated-name holds") &&
+        narrowed.reason.includes("3 test files import the edits"),
+      `got: ${JSON.stringify(narrowed).slice(0, 900)}`,
     );
 
     fs.rmSync(workerPidFile, { force: true });
@@ -698,7 +731,7 @@ async function main() {
     check(
       "a stopped run with no failure is noted without blocking",
       undecided.decision === undefined &&
-        undecided.systemMessage?.includes("were stopped at the 8s deadline"),
+        undecided.systemMessage?.includes("stopped at the 8s deadline"),
       `got: ${JSON.stringify(undecided).slice(0, 600)}`,
     );
     const promptPayload = {
