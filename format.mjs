@@ -415,6 +415,8 @@ function getStopRoots({ data, repoRoot }) {
 //
 // Stop consumes the ledger by rotating it, so each turn end processes only the
 // edits made since the previous one rather than replaying the whole session.
+// The rotated file goes only once the checks are over, so a Stop the person
+// interrupts, or one that is killed, leaves its edits for the next Stop.
 // -------------------------------------------------------------------------
 
 // A subagent's hook payloads carry its parent's session_id plus its own
@@ -447,43 +449,52 @@ function recordSessionEdit(sessionId, absolutePath) {
   }
 }
 
+// The edits to check, an interrupted Stop's among them, and `done`, which
+// forgets them.
 function takeSessionEdits(sessionId) {
-  return sessionId ? takeLines(sessionEditsFile(sessionId)) : [];
+  if (!sessionId) {
+    return { done: () => {}, editedPaths: [] };
+  }
+  const { done, lines } = rotateLines(sessionEditsFile(sessionId));
+  return { done, editedPaths: lines };
 }
 
 // Reads a file's distinct lines and removes it.
 function takeLines(active) {
-  const pending = `${active}.pending`;
+  const { done, lines } = rotateLines(active);
+  done();
+  return lines;
+}
 
-  // Rotate first so edits arriving while this turn runs land in a fresh file
-  // and are picked up by the next Stop instead of being dropped.
+// Moves a file's lines aside and reads them, after any an earlier read left
+// there; `done` removes them. Lines arriving meanwhile land in a fresh file.
+function rotateLines(active) {
+  const pending = `${active}.pending`;
+  const left = readLines(pending);
   try {
     fs.renameSync(active, pending);
+    if (left.length > 0) {
+      fs.appendFileSync(pending, `${left.join("\n")}\n`);
+    }
   } catch {
-    // Nothing new since the last Stop; a leftover .pending from an interrupted
-    // run is still worth draining below.
+    // Nothing new since the last read.
   }
+  return {
+    done: () => fs.rmSync(pending, { force: true }),
+    lines: [...new Set([...left, ...readLines(pending)])],
+  };
+}
 
-  let content = "";
+function readLines(file) {
   try {
-    content = fs.readFileSync(pending, "utf8");
+    return fs
+      .readFileSync(file, "utf8")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
   } catch {
     return [];
   }
-  try {
-    fs.unlinkSync(pending);
-  } catch {
-    // Ignore -- a stale file is re-read harmlessly next turn.
-  }
-
-  return [
-    ...new Set(
-      content
-        .split("\n")
-        .map((line) => line.trim())
-        .filter(Boolean),
-    ),
-  ];
 }
 
 // -------------------------------------------------------------------------
@@ -686,13 +697,15 @@ async function recordShellEdits({ cwd, data }) {
 }
 
 // -------------------------------------------------------------------------
-// Tests stopped at the deadline
+// Tests that did not finish
 //
-// Everything a Stop hook can say to the agent, additionalContext included,
-// starts another turn, which a run cut short with no failure is not worth. The
-// packages wait in a file keyed by session instead, and reach the agent with
-// its next prompt or shell command, whichever comes first. A subagent's go to
-// the session that started it, which is the one that lands or pushes the work.
+// A package's run stopped at the deadline, or a test that ran into its own time
+// limit, which on a busy computer is usually the load. Everything a Stop hook
+// can say to the agent, additionalContext included, starts another turn, which
+// neither is worth. They wait in a file keyed by session instead, one package
+// or `<file> > <test>` a line, and reach the agent with its next prompt or
+// shell command, whichever comes first. A subagent's go to the session that
+// started it, which is the one that lands or pushes the work.
 // -------------------------------------------------------------------------
 
 function stoppedTestsFile(sessionId) {
@@ -703,14 +716,15 @@ function stoppedTestsFile(sessionId) {
   );
 }
 
-function recordStoppedTests(sessionId, packages) {
-  if (!sessionId || packages.length === 0) {
+function recordStoppedTests(sessionId, { cut, timedOut }) {
+  const lines = [...cut, ...timedOut];
+  if (!sessionId || lines.length === 0) {
     return;
   }
   try {
     const file = stoppedTestsFile(sessionId);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, `${packages.join("\n")}\n`);
+    fs.appendFileSync(file, `${lines.join("\n")}\n`);
   } catch {
     // Best effort: the person still sees the note on screen.
   }
@@ -721,13 +735,17 @@ function takeStoppedTestsNote(data) {
   if (!data.session_id || data.agent_id) {
     return "{}";
   }
-  const packages = takeLines(stoppedTestsFile(data.session_id));
-  if (packages.length === 0) {
+  const lines = takeLines(stoppedTestsFile(data.session_id));
+  if (lines.length === 0) {
     return "{}";
   }
+  const unfinished = describeUnfinished({
+    cut: lines.filter((line) => !line.includes(" > ")),
+    timedOut: lines.filter((line) => line.includes(" > ")),
+  });
   return JSON.stringify({
     hookSpecificOutput: {
-      additionalContext: `When you or a subagent of yours last finished, the related tests in ${packages.join(", ")} were stopped at the ${RELATED_TESTS_DEADLINE_SECONDS}s deadline before all had finished. Treat the unfinished ones as not run, not as passing. A landing script runs them again; before pushing to main any other way, run the ones your change affects.`,
+      additionalContext: `From the checks when you or a subagent of yours last finished: ${unfinished} A landing script runs them again; before pushing to main any other way, run the ones your change affects.`,
       hookEventName: data.hook_event_name,
     },
   });
@@ -1007,8 +1025,15 @@ async function ignoredFolderExcludes(packageDirectory) {
     .flatMap((folder) => ["--exclude", `${folder}**`]);
 }
 
+// How Vitest reports a test or hook that ran past its time limit. Vitest 4
+// leaves the placeholder it captured the stack with where the words belong.
+const TIMED_OUT =
+  /^(?:(?:\w*Error: )?(?:Test|Hook) timed out in \d+ms|Error: STACK_TRACE_ERROR\n)/;
+
+// The failures to report, and the tests that only ran past their time limit.
 function describeFailures(report, packageDirectory) {
   const lines = [];
+  const timedOut = [];
   for (const file of report.testResults ?? []) {
     const relativeFile = path.relative(packageDirectory, file.name);
     const failed = (file.assertionResults ?? []).filter(
@@ -1017,9 +1042,21 @@ function describeFailures(report, packageDirectory) {
     // A file that fails before any test runs (an import error, a throw at the
     // top level) has no failed assertion, only its own message.
     if (failed.length === 0 && file.status === "failed") {
-      lines.push(`${relativeFile}\n  ${firstLines(file.message)}`);
+      if (TIMED_OUT.test(file.message ?? "")) {
+        timedOut.push(`${relativeFile} > (its setup)`);
+      } else {
+        lines.push(`${relativeFile}\n  ${firstLines(file.message)}`);
+      }
     }
     for (const assertion of failed) {
+      const messages = assertion.failureMessages ?? [];
+      if (
+        messages.length > 0 &&
+        messages.every((message) => TIMED_OUT.test(message))
+      ) {
+        timedOut.push(`${relativeFile} > ${assertion.fullName}`);
+        continue;
+      }
       lines.push(
         `${relativeFile} > ${assertion.fullName}\n  ${firstLines(assertion.failureMessages?.[0])}`,
       );
@@ -1029,7 +1066,7 @@ function describeFailures(report, packageDirectory) {
   if (lines.length > shown.length) {
     shown.push(`… and ${lines.length - shown.length} more`);
   }
-  return shown;
+  return { failures: shown, timedOut };
 }
 
 function firstLines(message = "", count = 6) {
@@ -1080,6 +1117,7 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
   const deadline = Date.now() + RELATED_TESTS_DEADLINE_SECONDS * 1000;
   const sections = [];
   const cut = [];
+  const timedOut = [];
   // One package at a time: each run already spreads across workers, and two
   // suites at once on a shared checkout is what the worker cap is there to avoid.
   for (const [packageDirectory, files] of byPackage) {
@@ -1137,7 +1175,13 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
       fs.rmSync(outputFile, { force: true });
       fs.rmSync(finishedFailuresFile, { force: true });
     }
-    const failures = describeFailures(report, packageDirectory);
+    const { failures, timedOut: late } = describeFailures(
+      report,
+      packageDirectory,
+    );
+    timedOut.push(...late.map((test) =>
+        packageName === "." ? test : `${packageName}/${test}`,
+      ));
     if (failures.length > 0) {
       sections.push(`${packageName}:\n${failures.join("\n")}`);
     }
@@ -1145,8 +1189,12 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
   if (cut.length > 0) {
     times.cut = 1;
   }
+  if (timedOut.length > 0) {
+    times["timed-out"] = timedOut.length;
+  }
   return {
     cut,
+    timedOut,
     tests: sections.length > 0 ? `${sections.join("\n\n")}\n` : "",
   };
 }
@@ -1171,15 +1219,15 @@ function snapshotMtimes(repoRoot, relativePaths) {
 }
 
 // Returns whatever oxlint could not fix, what knip finds unused, which related
-// tests fail, and the packages whose tests ran out of time, when `report` is
-// set.
+// tests fail, and the packages and tests that ran out of time, when `report`
+// is set.
 async function formatFiles(
   repoRoot,
   relativePaths,
   { report = false, times = {} } = {},
 ) {
   if (relativePaths.length === 0 || !isInstrumentRepoRoot(repoRoot)) {
-    return { cut: [], lint: "", tests: "", unused: "" };
+    return { cut: [], lint: "", tests: "", timedOut: [], unused: "" };
   }
 
   // Spelling first, so every pass below sees corrected text. Unfiltered by
@@ -1224,16 +1272,16 @@ async function formatFiles(
   // import can be what leaves an export unused, and the tests should see the
   // code that will be committed. The two read and never write, so they run
   // side by side.
-  const [unused, { cut, tests }] = report
+  const [unused, { cut, tests, timedOut }] = report
     ? await Promise.all([
         timed(times, "knip", () => runKnip(repoRoot, relativePaths)),
         timed(times, "tests", () =>
           runRelatedTests(repoRoot, relativePaths, times),
         ),
       ])
-    : ["", { cut: [], tests: "" }];
+    : ["", { cut: [], tests: "", timedOut: [] }];
 
-  return { cut, lint: lintReport, tests, unused };
+  return { cut, lint: lintReport, tests, timedOut, unused };
 }
 
 // A checkout's own end-of-turn checks: `scripts/turn-end.ts`, when it has one,
@@ -1288,14 +1336,29 @@ function truncate(report) {
     : body;
 }
 
-// Says that silence about these packages' tests is not a pass.
-function describeCut(packages) {
-  return packages.length > 0
-    ? `Related tests in ${packages.join(", ")} were stopped at the ${RELATED_TESTS_DEADLINE_SECONDS}s deadline before all had finished. Treat the unfinished ones as not run, not as passing; CI runs them all.`
-    : "";
+// Says that silence about these tests is not a pass.
+function describeUnfinished({ cut, timedOut }) {
+  const sentences = [];
+  if (cut.length > 0) {
+    sentences.push(
+      `Related tests in ${cut.join(", ")} were stopped at the ${RELATED_TESTS_DEADLINE_SECONDS}s deadline before all had finished.`,
+    );
+  }
+  if (timedOut.length > 0) {
+    const more = timedOut.length - MAX_FAILURES_REPORTED;
+    sentences.push(
+      `These ran past their own time limit, usually because the computer was busy: ${timedOut.slice(0, MAX_FAILURES_REPORTED).join("; ")}${more > 0 ? `; and ${more} more` : ""}.`,
+    );
+  }
+  if (sentences.length > 0) {
+    sentences.push(
+      "Treat the unfinished ones as not run, not as passing or failing.",
+    );
+  }
+  return sentences.join(" ");
 }
 
-function buildReason({ cut, lint, tests, turnEnd, unused }) {
+function buildReason({ cut, lint, tests, timedOut, turnEnd, unused }) {
   const sections = [];
   if (lint.trim()) {
     sections.push(
@@ -1317,8 +1380,9 @@ function buildReason({ cut, lint, tests, turnEnd, unused }) {
       `The repo's own end-of-turn checks (scripts/turn-end.ts) found these in what you changed, which would fail at landing. Fix them before finishing:\n\n${truncate(turnEnd)}`,
     );
   }
-  if (sections.length > 0 && cut.length > 0) {
-    sections.push(describeCut(cut));
+  const unfinished = describeUnfinished({ cut, timedOut });
+  if (sections.length > 0 && unfinished) {
+    sections.push(unfinished);
   }
   return sections.join("\n\n");
 }
@@ -1393,11 +1457,18 @@ async function handleStop({ data, repoRoot }) {
   }
 
   pruneSessionEdits();
-  const editedPaths = takeSessionEdits(ledgerId(data));
-  if (editedPaths.length === 0) {
-    return "{}";
+  const { done, editedPaths } = takeSessionEdits(ledgerId(data));
+  try {
+    return editedPaths.length === 0
+      ? "{}"
+      : await checkEdits({ data, editedPaths });
+  } finally {
+    // An error of the hook's own would come back at every Stop.
+    done();
   }
+}
 
+async function checkEdits({ data, editedPaths }) {
   // Claude Code Stop and SubagentStop only: hand remaining problems back to
   // the agent so it fixes them in-context instead of via a manual lint run.
   // Other runtimes (Codex "stop") do not honor the block contract, so they
@@ -1414,7 +1485,14 @@ async function handleStop({ data, repoRoot }) {
   // A checkout's own checks go around the shared ones: what an edit made
   // stale is written again before the related tests read it, and the rest run
   // over the code as the fixes left it.
-  const found = { cut: [], lint: "", tests: "", turnEnd: "", unused: "" };
+  const found = {
+    cut: [],
+    lint: "",
+    tests: "",
+    timedOut: [],
+    turnEnd: "",
+    unused: "",
+  };
   for (const group of groupByCheckout(editedPaths)) {
     const root = group.repoRoot;
     const relativePaths = await dropIgnored(root, group.relativePaths);
@@ -1426,12 +1504,13 @@ async function handleStop({ data, repoRoot }) {
     const regenerated = await timed(times, "regenerate", () =>
       runTurnEnd(root, relativePaths, { regenerate: true }),
     );
-    const { cut, lint, tests, unused } = await formatFiles(
+    const { cut, lint, tests, timedOut, unused } = await formatFiles(
       root,
       relativePaths,
       { report: shouldReport, times },
     );
     found.cut.push(...cut);
+    found.timedOut.push(...timedOut);
     found.lint += lint;
     found.tests += tests;
     found.unused += unused;
@@ -1452,15 +1531,14 @@ async function handleStop({ data, repoRoot }) {
   }
 
   const reason = buildReason(found);
-  // A blocked agent reads about its stopped tests in the reason.
+  // A blocked agent reads about its unfinished tests in the reason.
   if (!reason || data.hook_event_name === "SubagentStop") {
-    recordStoppedTests(data.session_id, found.cut);
+    recordStoppedTests(data.session_id, found);
   }
   if (!reason) {
     // systemMessage ends the turn and shows the person the note.
-    return found.cut.length > 0
-      ? JSON.stringify({ systemMessage: describeCut(found.cut) })
-      : "{}";
+    const unfinished = describeUnfinished(found);
+    return unfinished ? JSON.stringify({ systemMessage: unfinished }) : "{}";
   }
   return JSON.stringify({
     decision: "block",

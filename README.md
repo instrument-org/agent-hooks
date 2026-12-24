@@ -50,7 +50,7 @@ Both scripts run against a real consuming repo (one with `node_modules` installe
 # and which checkouts format.mjs acts in
 node --test test/*.test.mjs
 
-# 42 behavioural assertions: what formats when, what is left alone,
+# 47 behavioural assertions: what formats when, what is left alone,
 # the parallel-agent scoping guarantee, nested worktrees, blocking,
 # related tests and their deadline, shell edits, and degenerate input
 node scripts/smoke.mjs <path-to-consuming-repo>

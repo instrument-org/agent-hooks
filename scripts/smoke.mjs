@@ -767,6 +767,45 @@ async function main() {
       `subagent: ${JSON.stringify(toSubagent)}, starter: ${JSON.stringify(toStarter)}`,
     );
 
+    // A test past its own time limit says the computer was busy more often
+    // than that the edit broke it.
+    const lateTest = `it("ran late", { timeout: 50 }, () => new Promise((resolve) => setTimeout(resolve, 5_000)));\n`;
+    const late = tested("late.mjs", "export const answer = 41;\n");
+    tested(
+      "late.test.mjs",
+      `${vitestImport}import { answer } from "./late.mjs";\nit("holds", () => { expect(answer).toBe(41); });\n${lateTest}`,
+    );
+    const lateOnly = await stoppedStop("tests-late", late);
+    check(
+      "a test past its own time limit is noted without blocking",
+      lateOnly.decision === undefined &&
+        lateOnly.systemMessage?.includes("late.test.mjs > ran late"),
+      `got: ${JSON.stringify(lateOnly).slice(0, 600)}`,
+    );
+    const lateNote = await contextOf({
+      ...promptPayload,
+      session_id: session("tests-late"),
+    });
+    check(
+      "the next prompt names the test that ran past its time limit",
+      lateNote?.additionalContext.includes("late.test.mjs > ran late"),
+      `got: ${JSON.stringify(lateNote)}`,
+    );
+    const mixed = tested("mixed.mjs", "export const answer = 41;\n");
+    tested(
+      "mixed.test.mjs",
+      `${vitestImport}import { answer } from "./mixed.mjs";\nit("is wrong", () => { expect(answer).toBe(42); });\n${lateTest}`,
+    );
+    const mixedStop = await stoppedStop("tests-mixed", mixed);
+    check(
+      "a failure beside a late test still blocks, with the late one apart",
+      mixedStop.decision === "block" &&
+        mixedStop.reason.includes("mixed.test.mjs > is wrong\n") &&
+        mixedStop.reason.includes("their own time limit") &&
+        !mixedStop.reason.includes("ran late\n"),
+      `got: ${JSON.stringify(mixedStop).slice(0, 900)}`,
+    );
+
     const workerPid = Number(read(workerPidFile));
     let workerAlive = true;
     for (let tries = 0; workerAlive && tries < 40; tries += 1) {
@@ -781,6 +820,58 @@ async function main() {
       "a stopped run leaves no test worker behind",
       !workerAlive,
       `pid ${workerPid} is still running`,
+    );
+
+    // The person interrupts a Stop partway through its tests, then edits
+    // another file: the next Stop checks both.
+    const interruptedSession = session("interrupted");
+    seedLedger(interruptedSession, [slow]);
+    fs.rmSync(workerPidFile, { force: true });
+    const interrupted = spawn("node", [hook], {
+      cwd: repoRoot,
+      env: { ...process.env, RELATED_TESTS_DEADLINE_SECONDS: "8" },
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    interrupted.stdin.end(
+      JSON.stringify({
+        hook_event_name: "Stop",
+        session_id: interruptedSession,
+        stop_hook_active: false,
+      }),
+    );
+    const interruptedGone = new Promise((resolve) =>
+      interrupted.once("close", resolve),
+    );
+    for (let tries = 0; !fs.existsSync(workerPidFile) && tries < 400; tries += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const interruptedPid = Number(read(workerPidFile));
+    interrupted.kill("SIGKILL");
+    await interruptedGone;
+    try {
+      process.kill(interruptedPid, "SIGKILL");
+    } catch {
+      // Gone with the hook.
+    }
+    fs.writeFileSync(slow, "export const answer = 41;\n");
+    fs.rmSync(path.join(testPackage, "slow.test.mjs"));
+    tested(
+      "slow.test.mjs",
+      `${vitestImport}import { answer } from "./slow.mjs";\nit("was interrupted", () => { expect(answer).toBe(42); });\n`,
+    );
+    const resumed = await stoppedStop("interrupted", brokenSource);
+    check(
+      "a Stop after an interrupted one checks both turns' edits",
+      resumed.decision === "block" &&
+        resumed.reason.includes("was interrupted") &&
+        resumed.reason.includes("adds up"),
+      `got: ${JSON.stringify(resumed).slice(0, 900)}`,
+    );
+    const afterwards = await stoppedStop("interrupted", sound);
+    check(
+      "a finished Stop forgets its edits",
+      afterwards.decision === undefined,
+      `got: ${JSON.stringify(afterwards).slice(0, 600)}`,
     );
 
     console.log("\nShell edits");
