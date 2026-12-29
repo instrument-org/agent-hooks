@@ -191,6 +191,52 @@ test("landing queue and batches", { concurrency: true, timeout: 120_000 }, async
     }
   });
 
+  await t.test("keeps a branch that gained a commit after a batch took it", async () => {
+    const repo = makeRepo();
+    repo.branch("first", { "first.txt": "1" });
+    repo.branch("b", { "b.txt": "b" });
+    repo.branch("c", { "c.txt": "c" });
+
+    const first = repo.land("first", { checkSeconds: 3 });
+    await repo.checking("first");
+    const rest = ["b", "c"].map((name) => repo.land(name, { checkSeconds: 3 }));
+    // Whichever of the two takes the other checks both together.
+    let holder;
+    for (let i = 0; i < 200 && !holder; i++) {
+      holder = repo.checks().find((line) => /b\.txt c\.txt/.test(line))?.match(/^all (\w+):/)?.[1];
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const member = holder === "b" ? "c" : "b";
+    repo.commit(path.join(repo.root, member), { "late.txt": "late" });
+    const results = [await first, ...(await Promise.all(rest))];
+
+    for (const result of results) landed(result);
+    assert.ok(repo.onMain(`${member}.txt`));
+    assert.ok(!repo.onMain("late.txt"));
+    assert.equal(repo.git(repo.main, "show", `${member}:late.txt`), "late");
+    assert.match(results.find(({ name }) => name === member).out, /commits made after/);
+  });
+
+  await t.test("knows a batch landed a commit whose surrounding lines another changed", async () => {
+    const repo = makeRepo();
+    const lines = (changes) =>
+      Array.from({ length: 12 }, (_, i) => changes[i] ?? `line ${i}`).join("\n") + "\n";
+    repo.commit(repo.main, { shared: lines({}) });
+    repo.git(repo.main, "push", "--quiet");
+    // Two lines apart: the picks merge cleanly, and each is in the other's context.
+    repo.branch("first", { "first.txt": "1" });
+    repo.branch("b", { shared: lines({ 4: "b" }) });
+    repo.branch("c", { shared: lines({ 7: "c" }) });
+
+    const first = repo.land("first", { checkSeconds: 3 });
+    await repo.checking("first");
+    const results = [await first, ...(await Promise.all([repo.land("b"), repo.land("c")]))];
+
+    for (const result of results) landed(result);
+    assert.equal(repo.checks().length, 2, repo.checks().join("\n"));
+    assert.equal(repo.git(repo.main, "show", "main:shared"), lines({ 4: "b", 7: "c" }).trim());
+  });
+
   await t.test("a batch that fails its checks lands each branch alone", async () => {
     const repo = makeRepo();
     repo.branch("first", { "first.txt": "1" });
@@ -211,6 +257,29 @@ test("landing queue and batches", { concurrency: true, timeout: 120_000 }, async
     assert.equal(repo.checks().length, 4);
     assert.ok(existsSync(path.join(repo.root, "bad")));
     assert.deepEqual(repo.queueLeft(), []);
+  });
+
+  await t.test("keeps a commit made while the batch it was made beside fails", async () => {
+    const repo = makeRepo();
+    repo.branch("first", { "first.txt": "1" });
+    repo.branch("a", { "broken-a": "a" });
+    repo.branch("b", { "broken-b": "b" });
+
+    const first = repo.land("first", { checkSeconds: 3 });
+    await repo.checking("first");
+    const rest = ["a", "b"].map((name) => repo.land(name, { checkSeconds: 3 }));
+    let holder;
+    for (let i = 0; i < 200 && !holder; i++) {
+      holder = repo.checks().find((line) => /broken-a broken-b/.test(line))?.match(/^all (\w+):/)?.[1];
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    repo.commit(path.join(repo.root, holder), { "late.txt": "late" });
+    landed(await first);
+    await Promise.all(rest);
+
+    assert.equal(repo.git(repo.main, "show", `${holder}:late.txt`), "late");
+    // Its own commit and the late one, and none of the other branch's.
+    assert.equal(repo.git(repo.main, "rev-list", "--count", `main..${holder}`), "2");
   });
 
   await t.test("two branches that only fail together land one of them", async () => {

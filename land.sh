@@ -277,14 +277,26 @@ landed_in_batch() {
   local kind sha holder
   read -r kind sha holder <<< "$(result)"
   [[ "$kind" == alone ]] && return 1
-  # The batch put this branch's commits on the target under new hashes.
-  if git cherry "$target" "$(cat "$entry/tip")" | grep -q '^+'; then
-    fail "$holder reported landing this branch, but $target lacks some of its commits; rerun"
-  fi
+  # The batch put this branch's commits on the target under new hashes. One
+  # picked beside another change to the same lines has a new patch id too,
+  # which `git cherry` reads as missing, so those are looked for by what a pick
+  # keeps: when, by whom and under what subject each was written.
+  local tip mark commit written='%aI %ae %s' on_target
+  tip=$(cat "$entry/tip")
+  on_target=$(git log --format="$written" "$tip..$sha")
+  while read -r mark commit; do
+    [[ "$mark" == + ]] || continue
+    grep -qxF -- "$(git log -1 --format="$written" "$commit")" <<< "$on_target" ||
+      fail "$holder reported landing this branch, but $target lacks some of its commits; rerun"
+  done < <(git cherry "$target" "$tip")
   [[ "$kind" == landed ]] ||
     fail "landed on local $target in $holder's batch, but its push failed and the worktree was kept; fix what it printed, then run: git -C \"$target_root\" push origin $target"
   echo "land: landed in $holder's batch; $target is at $(git log -1 --format='%h %s' "$sha")"
   [[ "$push" == true ]] && after_push "$sha"
+  if [[ "$(git rev-parse HEAD)" != "$tip" ]]; then
+    echo "land: kept $worktree_root: $branch has commits made after it queued, which did not land; run this again to land them"
+    keep=true
+  fi
   finish
 }
 
@@ -317,10 +329,11 @@ if [[ "$push" == true ]]; then
   sync_target
 fi
 
-# The queue entries this landing took into its batch, and the tip of its own
-# commits without them.
+# The queue entries this landing took into its batch, the tip of its own
+# commits without them, and the tip with them.
 batch=()
 own_tip=
+batch_tip=
 
 # Leaves every branch in the batch to land alone, and goes back to this
 # branch's own commits on the target and checks them alone, in full.
@@ -331,7 +344,9 @@ dissolve_batch() {
     (touch "$member/alone" && rm -f "$member/claim" && echo alone > "$member/result") 2> /dev/null || true
   done
   batch=()
-  git reset --quiet --hard "$own_tip"
+  # Takes the batch's commits off and keeps any made here since.
+  git rebase --quiet --onto "$own_tip" "$batch_tip" ||
+    fail "could not take the batch's commits off $branch; its own end at $own_tip"
   rebase_onto_target
   check all
 }
@@ -363,6 +378,7 @@ rebase_onto_target() {
       fail "$target changed the lockfile, and pnpm install failed in $worktree_root; fix that, then rerun"
     echo "land: installed $target's new lockfile in $worktree_root"
   fi
+  batch_tip=$(git rev-parse HEAD)
 }
 rebase_onto_target
 own_tip=$(git rev-parse HEAD)
@@ -405,6 +421,7 @@ take_batch() {
   if ((${#batch[@]} > 0)); then
     echo "land: checking $branch together with:$names"
   fi
+  batch_tip=$(git rev-parse HEAD)
 }
 take_batch
 
