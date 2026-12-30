@@ -84,9 +84,11 @@ fail() {
 worktree_root=$(git rev-parse --show-toplevel)
 main_root=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
 # Where the target is checked out, which is the only place it can be
-# fast-forwarded without leaving that checkout's files behind.
+# fast-forwarded without leaving that checkout's files behind. A reader that
+# stops early fails git, and under pipefail the script, on a long enough list,
+# so here and below each reads to the end.
 target_root=$(git worktree list --porcelain | awk -v ref="branch refs/heads/$target" '
-  /^worktree /{root = substr($0, 10)} $0 == ref {print root; exit}')
+  /^worktree /{root = substr($0, 10)} $0 == ref && !found {print root; found = 1}')
 [[ "$worktree_root" != "$main_root" ]] ||
   fail "run this from a linked worktree, not the primary checkout"
 # The checks below name files from the repo's top, wherever this was run from.
@@ -134,7 +136,7 @@ fi
 batchable() {
   local tip=$1
   [[ "$alone" == false ]] &&
-    ! git diff --name-only "$target...$tip" | grep -qxE 'pnpm-lock\.yaml|pnpm-workspace\.yaml' &&
+    ! git diff --name-only "$target...$tip" | grep -xE 'pnpm-lock\.yaml|pnpm-workspace\.yaml' > /dev/null &&
     [[ -z "$(git rev-list --merges "$target..$tip")" ]]
 }
 
@@ -232,7 +234,7 @@ finish() {
   # A worktree Claude Code made for a subagent stays locked while the subagent
   # runs, and the harness removes it once the subagent is done.
   if [[ "$keep" == false ]] &&
-    git worktree list --porcelain | grep -A5 -Fx "worktree $worktree_root" | grep -q '^locked'; then
+    git worktree list --porcelain | grep -A5 -Fx "worktree $worktree_root" | grep '^locked' > /dev/null; then
     echo "land: $worktree_root is locked by the harness, which removes it later"
     keep=true
   fi

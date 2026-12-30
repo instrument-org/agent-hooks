@@ -493,6 +493,27 @@ git push --quiet --no-verify origin ${commit}:refs/heads/main
     assert.deepEqual(readdirSync(path.join(repo.root, "second")), []);
   });
 
+  await t.test("lands where git is still listing worktrees after the target's", async () => {
+    const repo = makeRepo();
+    repo.branch("long-list", { "long.txt": "1" });
+    const bin = path.join(repo.root, "bin");
+    mkdirSync(bin);
+    const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    writeFileSync(
+      path.join(bin, "git"),
+      `#!/usr/bin/env bash
+if [[ "$*" == "worktree list --porcelain" ]]; then
+  "${git}" "$@" && sleep 0.3 && printf 'worktree /elsewhere\\nbranch refs/heads/other\\n\\n'
+  exit
+fi
+exec "${git}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    landed(await repo.land("long-list", { extraEnv: { PATH: `${bin}:${process.env.PATH}` } }));
+    assert.ok(repo.onMain("long.txt"));
+  });
+
   await t.test("refuses a repo with no checks to land with", async () => {
     const repo = makeRepo();
     repo.git(repo.main, "rm", "--quiet", "scripts/land-checks.sh");
