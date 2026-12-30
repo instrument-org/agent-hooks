@@ -442,7 +442,9 @@ check() {
     check_slot_log "land-checks skip $size"
     return 0
   fi
-  if "$checks" "$1" "$target" "${@:2}"; then
+  # Every other landing waits on this one, so its checks take no place among
+  # the heavy work check-slot.mjs counts.
+  if CHECK_SLOT_COUNTED=1 "$checks" "$1" "$target" "${@:2}"; then
     check_slot_log "land-checks pass $size"
     [[ "$1" != all ]] || touch "$passed/$tree"
     return 0

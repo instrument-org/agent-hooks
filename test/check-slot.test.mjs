@@ -21,12 +21,19 @@ beforeEach(() => {
 });
 after(() => rmSync(root, { force: true, recursive: true }));
 
-function run(slots, code, env = {}) {
-  const { CI: _, ...inherited } = process.env;
+function run(slots, code, env = {}, name = "types") {
+  const { CI: _, CHECK_SLOT_COUNTED: __, ...inherited } = process.env;
   const child = spawn(
     process.execPath,
-    [script, "types", String(slots), process.execPath, "-e", code],
-    { env: { ...inherited, CHECK_SLOT_DIR: dir, ...env } },
+    [script, name, String(slots), process.execPath, "-e", code],
+    {
+      env: {
+        ...inherited,
+        CHECK_SLOT_DIR: dir,
+        CHECK_SLOT_SHARED: "9",
+        ...env,
+      },
+    },
   );
   let stderr = "";
   child.stderr.on("data", (data) => (stderr += data));
@@ -40,9 +47,29 @@ const until = async (check) => {
   while (!check()) await new Promise((resolve) => setTimeout(resolve, 10));
 };
 
+/** Code that marks when it runs, and the most of them that ran at once. */
+function marker() {
+  const marks = path.join(dir, "marks");
+  const file = JSON.stringify(marks);
+  return {
+    code: `const fs=require("fs");fs.appendFileSync(${file},"+");setTimeout(()=>fs.appendFileSync(${file},"-"),60)`,
+    most() {
+      let running = 0;
+      let most = 0;
+      for (const mark of readFileSync(marks, "utf8")) {
+        running += mark === "+" ? 1 : -1;
+        most = Math.max(most, running);
+      }
+      return most;
+    },
+  };
+}
+
+const slotFiles = () =>
+  readdirSync(dir).filter((file) => file !== "marks" && file !== "waits.log");
+
 test("never runs more commands at once than there are slots", async () => {
-  const log = path.join(dir, "log");
-  const code = `const fs=require("fs");fs.appendFileSync(${JSON.stringify(log)},"+");setTimeout(()=>fs.appendFileSync(${JSON.stringify(log)},"-"),60)`;
+  const { code, most } = marker();
   // Every slot starts out held by a process that is gone, so the takers race
   // to take them over too.
   const gone = run(1, "").child;
@@ -56,14 +83,53 @@ test("never runs more commands at once than there are slots", async () => {
     runs.map((result) => result.exit),
     Array(8).fill(0),
   );
-  let running = 0;
-  let most = 0;
-  for (const mark of readFileSync(log, "utf8")) {
-    running += mark === "+" ? 1 : -1;
-    most = Math.max(most, running);
-  }
-  assert.equal(most, 2);
-  assert.deepEqual(readdirSync(dir), ["log"]);
+  assert.equal(most(), 2);
+  assert.deepEqual(slotFiles(), []);
+});
+
+test("commands of every name add up to the shared places", async () => {
+  const { code, most } = marker();
+  await Promise.all(
+    ["types", "tests", "builds"].flatMap((name) =>
+      Array.from(
+        { length: 3 },
+        () => run(3, code, { CHECK_SLOT_SHARED: "2" }, name).done,
+      ),
+    ),
+  );
+  assert.equal(most(), 2);
+  assert.deepEqual(slotFiles(), []);
+});
+
+test("holds no slot of its own while it waits for a shared place", async () => {
+  writeFileSync(path.join(dir, "shared.0"), String(process.pid));
+  const { child, done } = run(1, "", { CHECK_SLOT_SHARED: "1" }, "builds");
+  let stderr = "";
+  child.stderr.on("data", (data) => (stderr += data));
+  await until(() => stderr.includes("already runs 1 heavy"));
+  // A counted command, as a landing's is, takes the one build slot meanwhile.
+  const counted = await run(
+    1,
+    "",
+    { CHECK_SLOT_COUNTED: "1", CHECK_SLOT_SHARED: "1" },
+    "builds",
+  ).done;
+  assert.equal(counted.exit, 0);
+  assert.equal(counted.stderr.includes("heavy"), false);
+  rmSync(path.join(dir, "shared.0"));
+  assert.equal((await done).exit, 0);
+});
+
+test("a command started by a held one is not counted twice", async () => {
+  const inner = JSON.stringify([script, "types", "1", process.execPath, "-e", ""]);
+  const { exit, stderr } = await run(
+    1,
+    `process.exit(require("child_process").spawnSync(process.execPath, ${inner}, { stdio: "inherit" }).status)`,
+    { CHECK_SLOT_SHARED: "1", CHECK_SLOT_WAIT_SECONDS: "5" },
+    "tests",
+  ).done;
+  assert.equal(exit, 0);
+  assert.equal(stderr, "");
 });
 
 test("exits as the command does", async () => {
