@@ -237,6 +237,53 @@ test("landing queue and batches", { concurrency: true, timeout: 120_000 }, async
     assert.equal(repo.git(repo.main, "show", "main:shared"), lines({ 4: "b", 7: "c" }).trim());
   });
 
+  // A pre-push hook that pushes `commit` first, as another session does
+  // between this push reading origin's main and changing it.
+  const raceThePush = (repo, commit) =>
+    writeFileSync(
+      path.join(repo.main, ".git/hooks/pre-push"),
+      `#!/usr/bin/env bash
+once="$(git rev-parse --path-format=absolute --git-common-dir)/raced"
+[[ -e "$once" ]] && exit 0
+touch "$once"
+git push --quiet --no-verify origin ${commit}:refs/heads/main
+`,
+      { mode: 0o755 },
+    );
+
+  for (const [what, commit] of [
+    ["carried its commits", "main"],
+    ["left some of its commits", "main~1"],
+  ]) {
+    await t.test(`lands when another push ${what} at the same moment`, async () => {
+      const repo = makeRepo();
+      repo.branch("raced", { "one.txt": "1" });
+      repo.commit(path.join(repo.root, "raced"), { "two.txt": "2" });
+      raceThePush(repo, commit);
+      landed(await repo.land("raced"));
+      assert.equal(
+        repo.git(repo.root, "--git-dir", "origin.git", "rev-parse", "main"),
+        repo.git(repo.main, "rev-parse", "main"),
+      );
+    });
+  }
+
+  await t.test("reports a push origin refuses, after one try", async () => {
+    const repo = makeRepo();
+    const tries = path.join(repo.root, "tries");
+    writeFileSync(
+      path.join(repo.root, "origin.git/hooks/update"),
+      `#!/usr/bin/env bash\necho try >> "${tries}"\necho "commits must be signed" >&2\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    repo.branch("refused", { "refused.txt": "1" });
+    const { code, out } = await repo.land("refused");
+    assert.equal(code, 1, out);
+    assert.match(out, /commits must be signed/);
+    assert.match(out, /landed on local main, but the push failed/);
+    assert.equal(readFileSync(tries, "utf8"), "try\n");
+  });
+
   await t.test("a batch that fails its checks lands each branch alone", async () => {
     const repo = makeRepo();
     repo.branch("first", { "first.txt": "1" });

@@ -566,8 +566,24 @@ report_batch() {
     (echo "$1 $landed $branch" > "$member/result") 2> /dev/null || true
   done
 }
+# Pushes the target. Another session's push reaching origin in the same moment
+# makes git refuse this one; it often carried these commits too, and where it
+# did not, pushing again does.
+push_target() {
+  local refused tries=0
+  until refused=$(git -C "$target_root" push --quiet origin "refs/heads/$target:refs/heads/$target" 2>&1); do
+    if git -C "$target_root" fetch --quiet origin "$target" &&
+      git merge-base --is-ancestor "$landed" "$(git -C "$target_root" rev-parse FETCH_HEAD)"; then
+      return 0
+    fi
+    if ((++tries == 3)) || ! grep -q 'cannot lock ref' <<< "$refused"; then
+      printf '%s\n' "$refused" >&2
+      return 1
+    fi
+  done
+}
 if [[ "$push" == true ]]; then
-  if ! git -C "$target_root" push --quiet origin "refs/heads/$target:refs/heads/$target"; then
+  if ! push_target; then
     report_batch unpushed
     fail "landed on local $target, but the push failed and the worktree was kept; fix what it printed, then run: git -C \"$target_root\" push origin $target"
   fi
