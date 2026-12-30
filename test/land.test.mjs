@@ -557,6 +557,73 @@ wait
     assert.deepEqual(repo.queueLeft(), []);
   });
 
+  // --alone keeps them out of a batch, so each has to wait for its own turn. The
+  // last waits longer than LAND_QUEUE_SECONDS, but never that long for one.
+  t.test(
+    "gives the turn to the landing that has waited longest, however long that is",
+    async () => {
+      const repo = makeRepo();
+      const names = ["first", "b", "c", "d", "e"];
+      for (const name of names) repo.branch(name, { [`${name}.txt`]: name });
+      const landings = [repo.land("first", { args: ["--alone"], checkSeconds: 7 })];
+      await repo.checking("first");
+      for (const name of names.slice(1)) {
+        landings.push(
+          repo.land(name, {
+            args: ["--alone"],
+            checkSeconds: 4,
+            extraEnv: { LAND_QUEUE_SECONDS: "14" },
+          }),
+        );
+        // An entry's name starts with the second it queued.
+        await new Promise((r) => setTimeout(r, 1100));
+      }
+
+      for (const result of await Promise.all(landings)) landed(result);
+      const order = repo.checks().map((line) => line.match(/^all (\w+):/)?.[1]);
+      assert.deepEqual(order.filter(Boolean), names);
+    },
+  );
+
+  t.test("passes over a waiting landing that has stopped running", async () => {
+    const repo = makeRepo();
+    for (const name of ["first", "frozen", "waits"]) repo.branch(name, { [`${name}.txt`]: name });
+    const first = repo.land("first", { args: ["--alone"], checkSeconds: 4 });
+    await repo.checking("first");
+    const queue = path.join(repo.main, ".git/land-queue");
+    const [ahead] = repo.queueLeft();
+    const frozen = repo.land("frozen", { args: ["--alone"] });
+    let entry;
+    while (!entry || !existsSync(path.join(queue, entry, "waiting"))) {
+      await new Promise((r) => setTimeout(r, 50));
+      entry = repo.queueLeft().find((name) => name !== ahead);
+    }
+    const pid = Number(readFileSync(path.join(queue, entry, "pid"), "utf8"));
+    process.kill(pid, "SIGSTOP");
+    const longAgo = new Date(Date.now() - 120_000);
+    utimesSync(path.join(queue, entry, "waiting"), longAgo, longAgo);
+    await new Promise((r) => setTimeout(r, 1100));
+    landed(await repo.land("waits", { args: ["--alone"] }));
+    process.kill(pid, "SIGCONT");
+
+    landed(await first);
+    landed(await frozen);
+  });
+
+  t.test("gives up on one landing that keeps the turn", async () => {
+    const repo = makeRepo();
+    for (const name of ["holds", "waits"]) repo.branch(name, { [`${name}.txt`]: name });
+    const holds = repo.land("holds", { args: ["--alone"], checkSeconds: 8 });
+    await repo.checking("holds");
+    const waits = await repo.land("waits", {
+      args: ["--alone"],
+      extraEnv: { LAND_QUEUE_SECONDS: "2" },
+    });
+    assert.notEqual(waits.code, 0);
+    assert.match(waits.out, /one landing \(pid \d+\) held the turn for 2s/);
+    landed(await holds);
+  });
+
   t.test("stops its check when it is told to stop", async () => {
     const repo = makeHangingRepo();
     const hangs = repo.land("hangs");

@@ -24,7 +24,9 @@
 # `all` is recorded under the shared git dir, so a landing rerun on the same
 # tree does not check it again.
 #
-# Landings take turns, one at a time across every worktree. The one whose turn
+# Landings take turns, one at a time across every worktree, the one that has
+# waited longest first. A landing gives up only once the same landing has held
+# the turn for 30 minutes (LAND_QUEUE_SECONDS). The one whose turn
 # it is takes the branches waiting behind it into its own landing: it puts their
 # commits on top of its own, checks them all as one change, and lands them
 # together, so three agents finishing at once pay for one round of checks, not
@@ -147,7 +149,8 @@ batchable() {
 # The queue: one folder per waiting landing under the shared git dir, holding
 # what another landing needs to take its branch into a batch. `claim` names the
 # landing checking it in a batch, `result` what came of that, `holding` marks
-# the landing whose turn it is, and `alone` one that no batch may take.
+# the landing whose turn it is, `alone` one that no batch may take, and
+# `waiting` one that would take the turn now, touched at every look.
 # The copy beside this script, which matches it.
 source "$(dirname "${BASH_SOURCE[0]}")/check-slots.sh"
 common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
@@ -224,15 +227,31 @@ result() {
   cat "$entry/result" 2> /dev/null || true
 }
 
+# Whether a landing that queued earlier is waiting for the turn too. One that
+# has not looked for a minute is stopped or hung, and is passed over.
+outwaited() {
+  local member pid
+  for member in "$queue"/*/; do
+    member=${member%/}
+    [[ "$member" != "$entry" ]] || return 1
+    [[ -n "$(find "$member/waiting" -mmin -1 2> /dev/null)" && ! -e "$member/result" ]] || continue
+    pid=$(cat "$member/pid" 2> /dev/null) && kill -0 "$pid" 2> /dev/null || continue
+    claimed "$member" || return 0
+  done
+  return 1
+}
+
 # Waits until either this landing's turn comes (returns holding the land slot)
 # or another landing has taken this branch into its batch and finished
 # (returns with a result). While a batch has it, the wait is that landing's.
 wait_turn() {
-  local waited=0 announced=false
+  local waited=0 stalled=0 announced=false holder last_holder=
   while true; do
     [[ -n "$(result)" ]] && return 0
-    if ! claimed "$entry" && try_check_slot land 1; then
+    touch "$entry/waiting"
+    if ! claimed "$entry" && ! outwaited && try_check_slot land 1; then
       trap on_exit EXIT
+      rm -f "$entry/waiting"
       # A batch may have taken or finished this branch between the look and
       # the take.
       if [[ -z "$(result)" ]] && ! claimed "$entry"; then
@@ -247,15 +266,21 @@ wait_turn() {
         announced=claimed
       fi
     else
-      if ((waited >= ${LAND_QUEUE_SECONDS:-1800})); then
+      holder=$(check_slot_holder "$(check_slot_root)/land.0")
+      if [[ -n "$holder" && "$holder" != "$last_holder" ]]; then
+        last_holder=$holder
+        stalled=0
+      fi
+      if ((stalled >= ${LAND_QUEUE_SECONDS:-1800})); then
         check_slot_log "land gave-up $waited"
-        fail "another landing held the queue for ${waited}s; rerun once it finishes"
+        fail "one landing (pid $last_holder) held the turn for ${stalled}s; rerun once it finishes"
       fi
       if [[ "$announced" == false ]]; then
         echo "land: waiting for the landing ahead (pid $(cat "$(check_slot_root)"/land.*/pid 2> /dev/null | paste -sd' ' -))"
         announced=true
       fi
       waited=$((waited + ${LAND_POLL_SECONDS:-3}))
+      stalled=$((stalled + ${LAND_POLL_SECONDS:-3}))
     fi
     sleep "${LAND_POLL_SECONDS:-3}"
   done

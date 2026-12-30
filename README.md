@@ -18,7 +18,7 @@ Claude Code runs it on `PreToolUse` (`Bash`), `PostToolUse` (`Edit|Write|Bash`),
 
 ## Landing
 
-`land.sh` lands a linked worktree on its target branch: rebase, check, fast-forward, push, remove the worktree. Landings take turns through a queue under the shared git dir, and the one whose turn it is takes the branches waiting behind it into a batch it checks once; a batch that fails lands each branch alone. Its header has the details and options.
+`land.sh` lands a linked worktree on its target branch: rebase, check, fast-forward, push, remove the worktree. Landings take turns through a queue under the shared git dir, the longest waiting first, and the one whose turn it is takes the branches waiting behind it into a batch it checks once; a batch that fails lands each branch alone. Its header has the details and options.
 
 A consuming repo provides `scripts/land-checks.sh` (`preview|all|types <target>`, checking `git diff <target>...HEAD`) and a `scripts/land.sh` that starts this one from the worktree's own `node_modules`, falling back to the primary checkout's:
 
