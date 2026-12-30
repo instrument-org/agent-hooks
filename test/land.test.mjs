@@ -126,13 +126,13 @@ function makeRepo() {
     return existsSync(queue) ? readdirSync(queue) : [];
   };
 
-  return { root, main, git, commit, branch, land, checks, checking, onMain, queueLeft };
+  return { root, main, log, git, commit, branch, land, checks, checking, onMain, queueLeft };
 }
 
 const landed = ({ name, code, out }) => assert.equal(code, 0, `${name}:\n${out}`);
 
-test("landing queue and batches", { concurrency: true, timeout: 120_000 }, async (t) => {
-  await t.test("lands the branches waiting behind a landing as one batch", async () => {
+test("landing queue and batches", { concurrency: 4, timeout: 120_000 }, (t) => {
+  t.test("lands the branches waiting behind a landing as one batch", async () => {
     const repo = makeRepo();
     repo.branch("first", { "first.txt": "1" });
     for (const name of ["b", "c", "d", "solo"]) {
@@ -168,7 +168,7 @@ test("landing queue and batches", { concurrency: true, timeout: 120_000 }, async
     assert.deepEqual(repo.queueLeft(), []);
   });
 
-  await t.test("hands every pushed landing, a batch's included, the after-push command for its push", async () => {
+  t.test("hands every pushed landing, a batch's included, the after-push command for its push", async () => {
     const repo = makeRepo();
     for (const name of ["first", "b", "c"]) {
       repo.branch(name, { [`${name}.txt`]: name });
@@ -191,7 +191,7 @@ test("landing queue and batches", { concurrency: true, timeout: 120_000 }, async
     }
   });
 
-  await t.test("keeps a branch that gained a commit after a batch took it", async () => {
+  t.test("keeps a branch that gained a commit after a batch took it", async () => {
     const repo = makeRepo();
     repo.branch("first", { "first.txt": "1" });
     repo.branch("b", { "b.txt": "b" });
@@ -217,7 +217,7 @@ test("landing queue and batches", { concurrency: true, timeout: 120_000 }, async
     assert.match(results.find(({ name }) => name === member).out, /commits made after/);
   });
 
-  await t.test("knows a batch landed a commit whose surrounding lines another changed", async () => {
+  t.test("knows a batch landed a commit whose surrounding lines another changed", async () => {
     const repo = makeRepo();
     const lines = (changes) =>
       Array.from({ length: 12 }, (_, i) => changes[i] ?? `line ${i}`).join("\n") + "\n";
@@ -255,7 +255,7 @@ git push --quiet --no-verify origin ${commit}:refs/heads/main
     ["carried its commits", "main"],
     ["left some of its commits", "main~1"],
   ]) {
-    await t.test(`lands when another push ${what} at the same moment`, async () => {
+    t.test(`lands when another push ${what} at the same moment`, async () => {
       const repo = makeRepo();
       repo.branch("raced", { "one.txt": "1" });
       repo.commit(path.join(repo.root, "raced"), { "two.txt": "2" });
@@ -268,7 +268,7 @@ git push --quiet --no-verify origin ${commit}:refs/heads/main
     });
   }
 
-  await t.test("reports a push origin refuses, after one try", async () => {
+  t.test("reports a push origin refuses, after one try", async () => {
     const repo = makeRepo();
     const tries = path.join(repo.root, "tries");
     writeFileSync(
@@ -284,7 +284,7 @@ git push --quiet --no-verify origin ${commit}:refs/heads/main
     assert.equal(readFileSync(tries, "utf8"), "try\n");
   });
 
-  await t.test("a batch that fails its checks lands each branch alone", async () => {
+  t.test("a batch that fails its checks lands each branch alone", async () => {
     const repo = makeRepo();
     repo.branch("first", { "first.txt": "1" });
     repo.branch("good", { "good.txt": "g" });
@@ -306,7 +306,7 @@ git push --quiet --no-verify origin ${commit}:refs/heads/main
     assert.deepEqual(repo.queueLeft(), []);
   });
 
-  await t.test("keeps a commit made while the batch it was made beside fails", async () => {
+  t.test("keeps a commit made while the batch it was made beside fails", async () => {
     const repo = makeRepo();
     repo.branch("first", { "first.txt": "1" });
     repo.branch("a", { "broken-a": "a" });
@@ -329,7 +329,7 @@ git push --quiet --no-verify origin ${commit}:refs/heads/main
     assert.equal(repo.git(repo.main, "rev-list", "--count", `main..${holder}`), "2");
   });
 
-  await t.test("two branches that only fail together land one of them", async () => {
+  t.test("two branches that only fail together land one of them", async () => {
     const repo = makeRepo();
     repo.branch("first", { "first.txt": "1" });
     repo.branch("a", { "clash-a": "a" });
@@ -344,7 +344,7 @@ git push --quiet --no-verify origin ${commit}:refs/heads/main
     assert.notEqual(repo.onMain("clash-a"), repo.onMain("clash-b"));
   });
 
-  await t.test("a branch whose commits conflict with the batch lands alone", async () => {
+  t.test("a branch whose commits conflict with the batch lands alone", async () => {
     const repo = makeRepo();
     repo.branch("first", { "first.txt": "1" });
     repo.branch("left", { README: "one\nleft\nthree\n" });
@@ -362,7 +362,7 @@ git push --quiet --no-verify origin ${commit}:refs/heads/main
     assert.match(refused.out, /stopped on a conflict/);
   });
 
-  await t.test("main moving during the checks is rebased onto and checked again", async () => {
+  t.test("main moving during the checks is rebased onto and checked again", async () => {
     const repo = makeRepo();
     repo.branch("first", { "first.txt": "1" });
 
@@ -384,7 +384,7 @@ git push --quiet --no-verify origin ${commit}:refs/heads/main
     ["preview all types moved", "moved"],
     [undefined, "all"],
   ]) {
-    await t.test(`main changing the landing's own files rechecks with ${recheck}`, async () => {
+    t.test(`main changing the landing's own files rechecks with ${recheck}`, async () => {
       const repo = makeRepo();
       repo.commit(repo.main, { notes: "a\nb\nc\nd\ne\n" });
       repo.git(repo.main, "push", "--quiet", "origin", "main");
@@ -406,7 +406,7 @@ git push --quiet --no-verify origin ${commit}:refs/heads/main
     });
   }
 
-  await t.test("installs a lockfile main changed before the checks, and only then", async () => {
+  t.test("installs a lockfile main changed before the checks, and only then", async () => {
     const repo = makeRepo();
     const bin = path.join(repo.root, "bin");
     mkdirSync(bin);
@@ -433,7 +433,7 @@ git push --quiet --no-verify origin ${commit}:refs/heads/main
     assert.equal(repo.checks().filter((line) => line.startsWith("pnpm")).length, 1);
   });
 
-  await t.test("runs the repo's CI before queuing and stops a change it fails", async () => {
+  t.test("runs the repo's CI before queuing and stops a change it fails", async () => {
     const repo = makeRepo();
     repo.branch("green", { "green.txt": "g" });
     repo.branch("red", { "ci-red.txt": "r" });
@@ -455,7 +455,7 @@ git push --quiet --no-verify origin ${commit}:refs/heads/main
     assert.deepEqual(repo.queueLeft(), []);
   });
 
-  await t.test("a rerun on a tree that passed its checks skips them", async () => {
+  t.test("a rerun on a tree that passed its checks skips them", async () => {
     const repo = makeRepo();
     repo.branch("first", { "first.txt": "1" });
     // Another session's edit to the same file in the primary checkout holds
@@ -474,7 +474,7 @@ git push --quiet --no-verify origin ${commit}:refs/heads/main
     assert.equal(repo.checks().length, 1);
   });
 
-  await t.test("leaves the shell that ran it a folder to stand in, removed by a later landing", async () => {
+  t.test("leaves the shell that ran it a folder to stand in, removed by a later landing", async () => {
     const repo = makeRepo();
     repo.branch("first", { "first.txt": "1" });
     repo.branch("second", { "second.txt": "2" });
@@ -493,7 +493,7 @@ git push --quiet --no-verify origin ${commit}:refs/heads/main
     assert.deepEqual(readdirSync(path.join(repo.root, "second")), []);
   });
 
-  await t.test("lands where git is still listing worktrees after the target's", async () => {
+  t.test("lands where git is still listing worktrees after the target's", async () => {
     const repo = makeRepo();
     repo.branch("long-list", { "long.txt": "1" });
     const bin = path.join(repo.root, "bin");
@@ -514,7 +514,64 @@ exec "${git}" "$@"
     assert.ok(repo.onMain("long.txt"));
   });
 
-  await t.test("refuses a repo with no checks to land with", async () => {
+  // The stub's check starts a process in a group of its own, as pnpm does, and
+  // both outlast the limit.
+  const hangingChecks = `#!/usr/bin/env bash
+[[ "$1" == preview || "$1" == modes ]] && exit 0
+echo "$1 $(git branch --show-current): " >> "$LAND_TEST_LOG"
+[[ "$(git branch --show-current)" == hangs ]] || exit 0
+set -m
+sleep 300 &
+echo $! > "$LAND_TEST_LOG.child"
+wait
+`;
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const makeHangingRepo = () => {
+    const repo = makeRepo();
+    writeFileSync(path.join(repo.main, "scripts/land-checks.sh"), hangingChecks);
+    repo.git(repo.main, "commit", "--quiet", "-am", "hang");
+    repo.branch("hangs", { "hangs.txt": "1" });
+    const child = () => Number(readFileSync(`${repo.log}.child`, "utf8"));
+    return { ...repo, child };
+  };
+
+  t.test("stops a hung check and hands the turn to the landing behind it", async () => {
+    const repo = makeHangingRepo();
+    repo.branch("waits", { "waits.txt": "1" });
+    const hangs = repo.land("hangs", { extraEnv: { LAND_CHECK_SECONDS: "3" } });
+    await repo.checking("hangs");
+    landed(await repo.land("waits"));
+    const result = await hangs;
+
+    assert.notEqual(result.code, 0);
+    assert.match(result.out, /sleep 300[^]*the checks hung/);
+    assert.ok(!alive(repo.child()));
+    assert.ok(!repo.onMain("hangs.txt"));
+    assert.deepEqual(repo.queueLeft(), []);
+  });
+
+  t.test("stops its check when it is told to stop", async () => {
+    const repo = makeHangingRepo();
+    const hangs = repo.land("hangs");
+    await repo.checking("hangs");
+    const [entry] = repo.queueLeft();
+    const pid = readFileSync(path.join(repo.main, ".git/land-queue", entry, "pid"), "utf8");
+    process.kill(Number(pid));
+    const result = await hangs;
+
+    assert.equal(result.code, 143);
+    assert.ok(!alive(repo.child()));
+    assert.deepEqual(repo.queueLeft(), []);
+  });
+
+  t.test("refuses a repo with no checks to land with", async () => {
     const repo = makeRepo();
     repo.git(repo.main, "rm", "--quiet", "scripts/land-checks.sh");
     repo.git(repo.main, "commit", "--quiet", "-m", "drop checks");

@@ -47,6 +47,10 @@
 # locally without pushing. --keep leaves the worktree and branch in place after
 # landing.
 #
+# A check still running after 25 minutes (LAND_CHECK_SECONDS) is taken for hung:
+# the landing stops it, prints what was still running and gives up its turn, so
+# the landings queued behind it go ahead.
+#
 # It never waits or refuses over CI on the target: fix a failure this branch
 # touches before landing, and name the rest in your report. A repo whose
 # land-checks.sh answers `modes` with `after-push` gets, after a push, the
@@ -175,7 +179,35 @@ printf '%s\n' "$push" > "$entry/push"
 git rev-parse HEAD > "$entry/tip"
 batchable HEAD || touch "$entry/alone"
 echo $$ > "$entry/pid"
+# Every process under pid $1, itself included. By parent and not by process
+# group, since pnpm and Turbo start what they run in groups of their own.
+process_tree() {
+  ps -Ao pid=,ppid= | awk -v root="$1" '
+    { parent[$1] = $2 }
+    END {
+      for (pid in parent) {
+        up = pid
+        while (up != root && up > 1 && (up in parent)) up = parent[up]
+        if (up == root) print pid
+      }
+    }'
+}
+# Ends the running check and everything it started. It waits for none of it to
+# go: a process stuck in the kernel may not until what it waits on returns.
+check_pid=
+stop_check() {
+  local pids
+  [[ -n "$check_pid" ]] || return 0
+  pids=$(process_tree "$check_pid")
+  check_pid=
+  # shellcheck disable=SC2086
+  kill $pids 2> /dev/null || true
+  sleep 2
+  # shellcheck disable=SC2086
+  kill -9 $pids 2> /dev/null || true
+}
 on_exit() {
+  stop_check
   release_check_slot
   rm -rf "$entry"
 }
@@ -433,6 +465,29 @@ passed=$(git rev-parse --path-format=absolute --git-common-dir)/land-pass
 mkdir -p "$passed"
 find "$passed" -type f -mtime +1 -delete 2> /dev/null || true
 
+# Runs a command, for at most LAND_CHECK_SECONDS. In the background, so a signal
+# to this script ends the command too instead of waiting for it.
+run_check() {
+  local waited=0 limit=${LAND_CHECK_SECONDS:-1500} status=0
+  "$@" &
+  check_pid=$!
+  while kill -0 "$check_pid" 2> /dev/null; do
+    if ((waited >= limit)); then
+      echo "land: still running after ${limit}s:" >&2
+      ps -o pid=,etime=,time=,stat=,command= -p "$(process_tree "$check_pid" | paste -sd, -)" |
+        cut -c1-200 >&2 || true
+      check_slot_log "land-checks hung $((${#batch[@]} + 1))"
+      stop_check
+      fail "the checks hung, so this landing stopped them (listed above with their CPU time) and gave up its turn. Nothing landed and your commits are safe on $branch; rerun"
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  wait "$check_pid" || status=$?
+  check_pid=
+  return "$status"
+}
+
 # Runs one of land-checks.sh's checks over everything the landing holds, with
 # any files the check takes after the target. A batch that fails is dissolved
 # and this branch checked alone, in full.
@@ -446,7 +501,7 @@ check() {
   fi
   # Every other landing waits on this one, so its checks take no place among
   # the heavy work check-slot.mjs counts.
-  if CHECK_SLOT_COUNTED=1 "$checks" "$1" "$target" "${@:2}"; then
+  if run_check env CHECK_SLOT_COUNTED=1 "$checks" "$1" "$target" "${@:2}"; then
     check_slot_log "land-checks pass $size"
     [[ "$1" != all ]] || touch "$passed/$tree"
     return 0
