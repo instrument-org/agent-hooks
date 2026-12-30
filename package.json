@@ -1,6 +1,6 @@
 {
   "name": "@instrument-org/agent-hooks",
-  "version": "1.22.0",
+  "version": "1.22.1",
   "type": "module",
   "files": [
     "finished-failures-reporter.mjs",
