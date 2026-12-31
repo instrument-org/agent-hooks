@@ -9,7 +9,7 @@ Per-spawn, single file:
 | Pass                                    | Warm  | Cold    |
 | --------------------------------------- | ----- | ------- |
 | node startup                            | 60ms  |         |
-| `typos --write-changes` (binary)        | 14ms  |         |
+| `typos` (binary)                        | 14ms  |         |
 | `typos` via `scripts/typos.ts`          | 79ms  |         |
 | `oxfmt`                                 | 155ms |         |
 | `oxlint --fix`                          | 514ms |         |
@@ -33,7 +33,7 @@ Turn-end cost, before and after those changes:
 | 3 packages edited            | 6.3s       | 2.2s  |
 | No new edits since last turn | full sweep | 75ms  |
 
-Adding the spelling pass put roughly 136ms back on a warm three-package turn, measured as a median over four runs against the preceding commit. That is the one pass whose cost is a fixed spawn rather than a function of what changed, so it is the floor a turn cannot go below once it has any edits at all.
+Adding the spelling pass put roughly 136ms back on a warm three-package turn, measured as a median over four runs against the preceding commit. It runs beside knip and the related tests, which take longer, so it adds nothing to a turn that runs either.
 
 ## The cold cache is a factor of ten, and installs reset it
 
@@ -46,6 +46,21 @@ Warming the cache in the background at session start would move that cost off th
 ## Where a real turn end spent its time
 
 Each Stop writes its per-step times to `stop-timings.log` in the checkout's shared git dir (`docs/architecture/format-hook.md`). Read those before timing a step by hand: they are real turns under real load, which a bench run on a quiet machine is not.
+
+## A shell command's two events
+
+Every Bash call runs the hook before and after it, so its cost is paid far more often than a turn end's: 288,500 runs in ten days of one computer's sessions. A quarter of those commands took under half a second, less than the hook's two runs around them.
+
+Asking `git status --untracked-files=all` which files are dirty was most of it: 136ms of 243ms, half of that the scan of 2,274 folders for untracked files, twice per command. With `--untracked-files=no` it took 34ms. Reading the paths out of the command's text and checking only those takes 0.3ms at the median and under 16ms at the 99th percentile over 4,000 real commands, and git runs only once one of them has changed.
+
+Both events together, median of six warm runs:
+
+| Command         | Asking git what is dirty | Reading the names |
+| --------------- | ------------------------ | ----------------- |
+| writes nothing  | 420ms                    | 92ms              |
+| writes one file | 408ms                    | 237ms             |
+
+`scripts/bench.mjs` times both, with the turn end.
 
 ## Three ways to measure this wrong
 

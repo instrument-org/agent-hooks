@@ -8,8 +8,8 @@
 //
 // Fixtures live in a temp directory inside the target repo and are removed on
 // exit, including on failure. Nothing outside that directory is touched but
-// git's list of worktrees, which has two of the fixtures while this runs. That
-// matters because a consuming repo usually has real work in progress.
+// git's list of worktrees, which has two of the fixtures while this runs, and
+// its objects, which keep two commits that no branch has. That matters because a consuming repo usually has real work in progress.
 
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
@@ -18,12 +18,20 @@ import path from "node:path";
 
 const FIXTURE_DIR = ".agent-hooks-smoke";
 const HOOK_TIMEOUT_MS = 120_000;
+// Signing can ask the person to approve the key.
+const COMMIT_CONFIG = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "commit.gpgsign=false",
+];
 
 // The spread is unicorn/no-useless-spread, an oxlint autofix that formatting
 // alone never applies.
 const UNFORMATTED_TS = "export const v = [...[1,2]]\n";
 const RAW_MARKDOWN = "# Title\n\n\n\nSome   text   \n";
-const MISSPELLED_MARKDOWN = "We recieve teh result.\n";
+// `trun` is a real name (an MP4 box) that typos has a single correction for.
+const MISSPELLED_MARKDOWN = "We recieve the `trun` box.\n";
 
 function parseArguments(argv) {
   const positional = [];
@@ -101,8 +109,8 @@ function seedLedger(sessionId, absolutePaths) {
 }
 
 function clearLedger(sessionId) {
-  const stoppedTests = ledgerFile(sessionId).replace(/txt$/, "stopped-tests");
-  for (const file of [ledgerFile(sessionId), stoppedTests]) {
+  for (const extension of ["txt", "notes", "told"]) {
+    const file = ledgerFile(sessionId).replace(/txt$/, extension);
     fs.rmSync(file, { force: true });
     fs.rmSync(`${file}.pending`, { force: true });
   }
@@ -234,6 +242,36 @@ async function main() {
     const spellSession = session("spell");
     const proseFile = fixture("prose.md", MISSPELLED_MARKDOWN);
     seedLedger(spellSession, [proseFile]);
+    const spelled = await runHook({
+      cwd: repoRoot,
+      hook,
+      payload: {
+        hook_event_name: "Stop",
+        session_id: spellSession,
+        stop_hook_active: false,
+      },
+    });
+    check(
+      "Stop leaves possible misspellings as they are",
+      read(proseFile) === MISSPELLED_MARKDOWN,
+      `got: ${read(proseFile).trim()}`,
+    );
+    check("they do not block Stop", spelled.trim() === "{}", `got: ${spelled}`);
+    const nextPrompt = (session_id) =>
+      runHook({
+        cwd: repoRoot,
+        hook,
+        payload: { hook_event_name: "UserPromptSubmit", session_id },
+      });
+    const listed = await nextPrompt(spellSession);
+    check(
+      "the next prompt lists them",
+      listed.includes("prose.md:1:4: ") &&
+        listed.includes("`recieve`") &&
+        listed.includes("`trun`"),
+      `got: ${listed}`,
+    );
+    seedLedger(spellSession, [proseFile]);
     await runHook({
       cwd: repoRoot,
       hook,
@@ -243,14 +281,11 @@ async function main() {
         stop_hook_active: false,
       },
     });
-    // Plain transpositions rather than British spellings, so this holds in any
-    // consuming repo: locale corrections are allowlistable per repo and one of
-    // them allows `colour` outright, for a library that spells its options that
-    // way.
+    const listedAgain = await nextPrompt(spellSession);
     check(
-      "misspellings are corrected at Stop",
-      read(proseFile) === "We receive the result.\n",
-      `got: ${read(proseFile).trim()}`,
+      "a word left as it is is listed once",
+      listedAgain.trim() === "{}",
+      `got: ${listedAgain}`,
     );
 
     // Asserted against the source rather than by behavior, which is a weaker
@@ -259,13 +294,12 @@ async function main() {
     // and only for the slash-anchored patterns; a bare filename is honored
     // either way. Every slash-anchored exclude in a consuming repo names a real
     // tracked file, so a behavioral version of this check would have to hand
-    // the hook one of them -- and would corrupt it in the exact case it exists
-    // to catch. The flag's effect is verified by hand against those paths; what
+    // the hook one of them, and Stop would format it. The flag's effect is verified by hand against those paths; what
     // is worth guarding here is that nobody quietly drops it.
     check(
       "the spelling pass passes --force-exclude",
       fs.readFileSync(hook, "utf8").includes('"--force-exclude"'),
-      "typos would rewrite files whose misspellings are the content",
+      "typos would list the misspellings a file is about",
     );
 
     // The guarantee that matters most: a turn must never rewrite files it did
@@ -868,6 +902,59 @@ async function main() {
       `got: ${JSON.stringify(mixedStop).slice(0, 900)}`,
     );
 
+    // Fails the first time it runs and passes the next, as a test does that a
+    // busy computer starved.
+    const ranOnce = path.join(testPackage, "ran-once");
+    const flaky = tested("flaky.mjs", "export const answer = 42;\n");
+    tested(
+      "flaky.test.mjs",
+      `import { existsSync, writeFileSync } from "node:fs";\n${vitestImport}import { answer } from "./flaky.mjs";
+it("needs a quiet computer", () => {
+  const ran = existsSync(${JSON.stringify(ranOnce)});
+  writeFileSync(${JSON.stringify(ranOnce)}, "");
+  expect(ran && answer).toBe(42);
+});\n`,
+    );
+    const flakySession = session("tests-flaky");
+    seedLedger(flakySession, [flaky]);
+    const flakyStop = JSON.parse(
+      await runHook({
+        cwd: repoRoot,
+        hook,
+        payload: {
+          hook_event_name: "Stop",
+          session_id: flakySession,
+          stop_hook_active: false,
+        },
+      }),
+    );
+    check(
+      "a test that fails and then passes alone is noted without blocking",
+      flakyStop.decision === undefined &&
+        flakyStop.systemMessage?.includes("passed when run alone") &&
+        flakyStop.systemMessage.includes(
+          "flaky.test.mjs > needs a quiet computer",
+        ),
+      `got: ${JSON.stringify(flakyStop).slice(0, 600)}`,
+    );
+    const lateThenWrong = tested("late-wrong.mjs", "export const answer = 41;\n");
+    tested(
+      "late-wrong.test.mjs",
+      `${vitestImport}import { onTestFinished } from "${path.join(repoRoot, "node_modules/vitest/dist/index.js")}";
+import { answer } from "./late-wrong.mjs";
+it("ran late and then failed", { timeout: 50 }, async () => {
+  onTestFinished(() => expect(answer).toBe(42));
+  await new Promise((resolve) => setTimeout(resolve, 5_000));
+});\n`,
+    );
+    const lateThenWrongStop = await stoppedStop("tests-late-wrong", lateThenWrong);
+    check(
+      "a test that ran late and failed on its way out is late, not failing",
+      lateThenWrongStop.decision === undefined &&
+        lateThenWrongStop.systemMessage?.includes("ran late and then failed"),
+      `got: ${JSON.stringify(lateThenWrongStop).slice(0, 600)}`,
+    );
+
     const workerPid = Number(read(workerPidFile));
     let workerAlive = true;
     for (let tries = 0; workerAlive && tries < 40; tries += 1) {
@@ -1017,6 +1104,9 @@ async function main() {
     // A session in one checkout writing in another it cds into, the way an
     // agent edits its worktree from the primary checkout.
     const otherCheckout = addWorktree("other");
+    for (const name of ["package.json", "node_modules"]) {
+      fs.symlinkSync(path.join(repoRoot, name), path.join(otherCheckout, name));
+    }
     process.env.AGENT_HOOKS_SMOKE_OTHER = otherCheckout;
     const otherSession = session("shell-other-checkout");
     const otherPayload = (event) => ({
@@ -1039,6 +1129,317 @@ async function main() {
       "a file written in a checkout the command cds into joins the ledger",
       otherLedger.includes(elsewhere),
       `ledger: ${otherLedger.trim()}`,
+    );
+
+    // The rest run in that checkout. Its commits are on no branch.
+    const git = (...args) =>
+      execFileSync("git", [...COMMIT_CONFIG, ...args], {
+        cwd: otherCheckout,
+        encoding: "utf8",
+      });
+    const other = (name, contents) => {
+      const file = path.join(otherCheckout, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, contents);
+      return file;
+    };
+    /** A command through both of its events; returns what the hook tells the
+     * agent after it, and leaves what it recorded in the session's ledger. */
+    const shell = async (sessionId, command, run, payload = {}) => {
+      const call = {
+        cwd: otherCheckout,
+        session_id: sessionId,
+        tool_input: { command },
+        tool_name: "Bash",
+        tool_use_id: "toolu_smoke_shell",
+        ...payload,
+      };
+      const event = (hook_event_name, cwd = call.cwd) =>
+        runHook({
+          cwd: repoRoot,
+          hook,
+          payload: { ...call, cwd, hook_event_name },
+        });
+      await event("PreToolUse");
+      run();
+      return event("PostToolUse", payload.endedIn);
+    };
+    const recorded = (sessionId) =>
+      fs.existsSync(ledgerFile(sessionId)) ? read(ledgerFile(sessionId)) : "";
+
+    const commitSession = session("shell-commit");
+    let committed;
+    await shell(
+      commitSession,
+      "cat > written.md <<'EOF' && git add written.md && git commit -qm m",
+      () => {
+        committed = other("written.md", RAW_MARKDOWN);
+        git("add", "written.md");
+        git("commit", "-qm", "smoke");
+      },
+    );
+    check(
+      "a file written and committed in one command joins the ledger",
+      recorded(commitSession).includes(committed),
+      `ledger: ${recorded(commitSession)}`,
+    );
+    const stopIn = async (sessionId, extra = {}) =>
+      JSON.parse(
+        await runHook({
+          cwd: repoRoot,
+          hook,
+          payload: {
+            hook_event_name: "Stop",
+            session_id: sessionId,
+            stop_hook_active: false,
+            ...extra,
+          },
+        }),
+      );
+    const rewrote = await stopIn(commitSession);
+    check(
+      "Stop says when it rewrites a committed file, without blocking",
+      read(committed) !== RAW_MARKDOWN &&
+        rewrote.decision === undefined &&
+        rewrote.systemMessage?.includes("after they were committed") &&
+        rewrote.systemMessage.includes(committed),
+      `got: ${JSON.stringify(rewrote)}`,
+    );
+
+    // Committed a while ago: git dates a commit to the second.
+    const restoreSession = session("shell-restore");
+    const restored = other("restored.md", RAW_MARKDOWN);
+    git("add", "restored.md");
+    execFileSync(
+      "git",
+      [...COMMIT_CONFIG, "commit", "-qm", "smoke"],
+      {
+        cwd: otherCheckout,
+        env: { ...process.env, GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z" },
+      },
+    );
+    fs.writeFileSync(restored, "# Other\n");
+    await shell(restoreSession, "git checkout -- restored.md", () =>
+      git("checkout", "--", "restored.md"),
+    );
+    check(
+      "a file a command puts back as it was committed does not join",
+      read(restored) === RAW_MARKDOWN && recorded(restoreSession) === "",
+      `ledger: ${recorded(restoreSession)}`,
+    );
+
+    const spacedSession = session("shell-spaced");
+    let spaced;
+    await shell(
+      spacedSession,
+      `W="${otherCheckout}/a folder"\ncat > "$W/my notes.ts"`,
+      () => {
+        spaced = other("a folder/my notes.ts", UNFORMATTED_TS);
+      },
+      { cwd: repoRoot },
+    );
+    check(
+      "a path with spaces, behind a variable the command sets, is recorded and formatted",
+      recorded(spacedSession).includes(spaced) &&
+        read(spaced).includes("[...[1, 2]]"),
+      `ledger: ${recorded(spacedSession)}`,
+    );
+
+    // The command names a.ts from one folder and ends in another that has an
+    // a.ts of its own.
+    const movedSession = session("shell-moved");
+    other("one/a.ts", UNFORMATTED_TS);
+    const bystander = other("two/a.ts", UNFORMATTED_TS);
+    await shell(
+      movedSession,
+      "echo > a.ts; popd",
+      () => other("one/a.ts", `${UNFORMATTED_TS}\n`),
+      {
+        cwd: path.join(otherCheckout, "one"),
+        endedIn: path.join(otherCheckout, "two"),
+      },
+    );
+    check(
+      "a command's names are read from where it started",
+      recorded(movedSession).includes("one/a.ts") &&
+        !recorded(movedSession).includes(bystander) &&
+        read(bystander) === UNFORMATTED_TS,
+      `ledger: ${recorded(movedSession)}`,
+    );
+
+    const longStart = performance.now();
+    await shell(
+      session("shell-long"),
+      [
+        "cat > long.md <<'EOF'",
+        ...Array.from({ length: 100 }, (_, index) => `cd folder${index}`),
+        ...Array.from({ length: 20_000 }, (_, index) => `word${index}`),
+        "\n".repeat(150_000),
+        "EOF",
+      ].join("\n"),
+      () => {},
+    );
+    const longMs = Math.round(performance.now() - longStart);
+    check(
+      "a long heredoc full of folders and blank lines is read quickly",
+      longMs < 5000,
+      `took ${longMs}ms`,
+    );
+
+    console.log("\nPackage rules");
+    const rules = other(
+      "packages/demo/AGENTS.md",
+      "# Demo\n\n## Structure\n\n## Evals\n",
+    );
+    const inDemo = (name) => () => other(`packages/demo/${name}`, "x\n");
+    const rulesSession = session("rules");
+    const firstEdit = await shell(
+      rulesSession,
+      "echo x > packages/demo/a.txt",
+      inDemo("a.txt"),
+    );
+    check(
+      "the first edit in a package names its AGENTS.md and sections",
+      firstEdit.includes(rules) && firstEdit.includes("(Structure; Evals)"),
+      `got: ${firstEdit}`,
+    );
+    const secondEdit = await shell(
+      rulesSession,
+      "echo x > packages/demo/b.txt",
+      inDemo("b.txt"),
+    );
+    check(
+      "the next edit there does not",
+      secondEdit.trim() === "{}",
+      `got: ${secondEdit}`,
+    );
+    const writeEvent = (session_id, file_path, extra) =>
+      runHook({
+        cwd: repoRoot,
+        hook,
+        payload: {
+          hook_event_name: "PostToolUse",
+          session_id,
+          tool_input: { file_path },
+          tool_name: "Write",
+          ...extra,
+        },
+      });
+    const written = await writeEvent(
+      session("rules-write"),
+      path.join(otherCheckout, "packages/demo/a.txt"),
+    );
+    check("a Write names it too", written.includes(rules), `got: ${written}`);
+    other(".gitignore", "scratch/\n");
+    const scratch = await writeEvent(
+      session("rules-scratch"),
+      other("packages/demo/scratch/probe.txt", "x\n"),
+    );
+    check(
+      "a gitignored file in a package does not",
+      scratch.trim() === "{}",
+      `got: ${scratch}`,
+    );
+
+    // The transcripts an agent that has the rules already leaves.
+    const transcript = path.join(fixtureRoot, "transcript.jsonl");
+    const toolUse = (input) => ({
+      cwd: otherCheckout,
+      message: { content: [{ input, type: "tool_use" }] },
+    });
+    const editAfter = async (name, entry, file = transcript, extra = {}) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `{}\n${JSON.stringify(entry)}\n{}\n`);
+      const id = session(`rules-${name}`);
+      if (extra.agent_id) {
+        sessions.add(`${id}.${extra.agent_id}`);
+      }
+      return writeEvent(id, path.join(otherCheckout, "packages/demo/a.txt"), {
+        transcript_path: transcript,
+        ...extra,
+      });
+    };
+    for (const [name, entry] of [
+      [
+        "attached",
+        { attachment: { path: "/x/packages/demo/CLAUDE.md", type: "nested_memory" } },
+      ],
+      ["read", toolUse({ file_path: rules })],
+      ["shown", toolUse({ command: "cd packages/demo && cat AGENTS.md" })],
+    ]) {
+      const already = await editAfter(name, entry);
+      check(
+        `an agent whose transcript has the file ${name} is not told`,
+        already.trim() === "{}",
+        `got: ${already}`,
+      );
+    }
+    const mentioned = await editAfter("mentioned", {
+      message: { content: [{ content: rules, type: "tool_result" }] },
+    });
+    check(
+      "a path in a command's output is not a read",
+      mentioned.includes(rules),
+      `got: ${mentioned}`,
+    );
+    const workflowAgent = await editAfter(
+      "workflow",
+      toolUse({ command: "cat packages/demo/AGENTS.md" }),
+      path.join(fixtureRoot, "transcript/subagents/workflows/w1/agent-a1.jsonl"),
+      { agent_id: "a1" },
+    );
+    check(
+      "a workflow's subagent is looked up in its own transcript",
+      workflowAgent.trim() === "{}",
+      `got: ${workflowAgent}`,
+    );
+
+    console.log("\nThe repo's own checks");
+    const turnEnd = (lines) =>
+      other(
+        "scripts/turn-end.ts",
+        `if (process.argv[2] === "--regenerate") console.log(${JSON.stringify(lines)});\n`,
+      );
+    const notRun = "not-run: docs/wire.md may be stale; run pnpm wire";
+    const turnEndSession = session("turn-end");
+    const prose = other("prose.md", "# Prose\n");
+    turnEnd(notRun);
+    seedLedger(turnEndSession, [prose]);
+    const outOfTime = await stopIn(turnEndSession);
+    check(
+      "a not-run line from turn-end.ts is noted without blocking",
+      outOfTime.decision === undefined &&
+        outOfTime.systemMessage?.includes(
+          "docs/wire.md may be stale; run pnpm wire",
+        ),
+      `got: ${JSON.stringify(outOfTime)}`,
+    );
+    const outOfTimeNote = await nextPrompt(turnEndSession);
+    check(
+      "the next prompt tells the agent",
+      outOfTimeNote.includes("run pnpm wire"),
+      `got: ${outOfTimeNote}`,
+    );
+    seedLedger(turnEndSession, [prose]);
+    const outOfTimeAgain = await stopIn(turnEndSession, {
+      stop_hook_active: true,
+    });
+    check(
+      "and so does the Stop after a block",
+      outOfTimeAgain.decision === undefined &&
+        outOfTimeAgain.systemMessage?.includes("run pnpm wire"),
+      `got: ${JSON.stringify(outOfTimeAgain)}`,
+    );
+    turnEnd(`${notRun}\nprose.md: say more`);
+    seedLedger(turnEndSession, [prose]);
+    const toFix = await stopIn(turnEndSession);
+    check(
+      "beside something to fix it is in the reason, apart from it",
+      toFix.decision === "block" &&
+        toFix.reason.includes("Fix them before finishing:\n\nprose.md: say more") &&
+        toFix.reason.includes("run pnpm wire") &&
+        !toFix.reason.includes("not-run: "),
+      `got: ${JSON.stringify(toFix)}`,
     );
 
     console.log("\nEdge cases");

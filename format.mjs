@@ -502,15 +502,13 @@ function readLines(file) {
 // Shell edits
 //
 // An agent writes files from Bash too (a heredoc, sed -i, a script), and no
-// Edit or Write event says which. PreToolUse on Bash notes the checkout's
-// dirty files and their mtimes; PostToolUse records each one that changed
-// during the command, and whose name the command contains, as this session's
-// edit, formatted like an Edit. A file a parallel agent saves in the same
-// checkout during those seconds is not named by this command, so it stays
-// out of the ledger; a script that writes files it never names is missed.
-// The checkouts looked at are the session's and each one of the same
-// repository the command `cd`s into, so a session in one checkout that edits a
-// worktree from Bash still formats and records what it wrote there.
+// Edit or Write event says which. PreToolUse on Bash notes the mtime of every
+// file the command's text names, and PostToolUse records each one that is new
+// or whose mtime moved as this session's edit, formatted like an Edit. A file a
+// parallel agent saves in the same checkout during those seconds is not named
+// by this command, so it stays out of the ledger; a script that writes files it
+// never names is missed. Git is asked only about files that did change, so a
+// command that writes nothing costs two node startups and no git.
 // -------------------------------------------------------------------------
 
 function shellSnapshotFile(sessionId, toolUseId) {
@@ -521,21 +519,28 @@ function shellSnapshotFile(sessionId, toolUseId) {
   );
 }
 
-// Every changed or untracked file in a checkout, by absolute path, with its
-// mtime; undefined when git cannot say.
-async function dirtyFiles(repoRoot) {
+// Which of these files, relative to a checkout, are changed or untracked;
+// undefined when git cannot say. A gitignored file is neither.
+async function dirtyFiles(repoRoot, relativePaths) {
   let stdout;
   try {
     ({ stdout } = await execFileAsync(
       "git",
       [
         ...NO_HOOKS,
+        // Writing the refreshed index would take the lock other sessions'
+        // commits need.
+        "--no-optional-locks",
+        "--literal-pathspecs",
         "status",
         "--porcelain=v1",
         "-z",
+        "--no-renames",
         "--untracked-files=all",
         // Reading a submodule would run a git of its own there.
         "--ignore-submodules=all",
+        "--",
+        ...relativePaths,
       ],
       {
         cwd: repoRoot,
@@ -546,121 +551,173 @@ async function dirtyFiles(repoRoot) {
   } catch {
     return undefined;
   }
+  return new Set(
+    stdout
+      .split("\0")
+      .filter(Boolean)
+      .map((entry) => path.normalize(entry.slice(3))),
+  );
+}
+
+// Which of these files, relative to a checkout, a commit made since `at`
+// touched. Git dates a commit to the second, so one from earlier in that second
+// counts too.
+async function filesCommittedSince(repoRoot, relativePaths, at) {
+  const { stdout } = await execTool(
+    "git",
+    [
+      ...NO_HOOKS,
+      "--literal-pathspecs",
+      "log",
+      `--since=${Math.floor(at / 1000)}`,
+      "--format=",
+      "--name-only",
+      "--no-renames",
+      "--no-show-signature",
+      "-z",
+      "--",
+      ...relativePaths,
+    ],
+    { cwd: repoRoot },
+  );
+  return new Set(
+    stdout.split("\0").map((entry) => path.normalize(entry.trim())),
+  );
+}
+
+// One shell word: quoted parts and bare ones run together, `"$W"/src/a.ts`.
+const SHELL_WORD = String.raw`(?:"[^"\n]*"|'[^'\n]*'|\\ |[^\s"'\\;&|<>()])+`;
+
+// A shell word's value: quotes gone, and `~`, `$VAR` and `${VAR}` expanded
+// outside single quotes the way the shell would.
+function expandShellWord(word, variables) {
+  const home = /^~(?=\/|$)/.test(word) ? os.homedir() : "";
+  return (
+    home +
+    word
+      .slice(home ? 1 : 0)
+      .replaceAll(
+        /'([^']*)'|"([^"]*)"|\\( )|([^"'\\]+)/g,
+        (_, literal, quoted, space, bare) =>
+          literal ?? space ?? expandVariables(quoted ?? bare, variables),
+      )
+  );
+}
+
+function expandVariables(text, variables) {
+  return text.replaceAll(
+    /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g,
+    (_, braced, bare) =>
+      variables.get(braced ?? bare) ?? process.env[braced ?? bare] ?? "",
+  );
+}
+
+// The directory the command starts in and every one it `cd`s or `pushd`es
+// into, each resolved against the one before it, and the variables it assigns.
+function readShellCommand(command, cwd) {
+  const directories = new Set([cwd]);
+  const variables = new Map();
+  let current = cwd;
+  // Not `\s`: a heredoc's run of blank lines would be read again from each one.
+  const pattern = new RegExp(
+    String.raw`(?:^|[;&|(\n])[ \t]*(?:(?:export[ \t]+)?([A-Za-z_]\w*)=|(?:cd|pushd)[ \t]+)(${SHELL_WORD})`,
+    "g",
+  );
+  for (const [, variable, word] of command.matchAll(pattern)) {
+    const value = expandShellWord(word, variables);
+    if (variable) {
+      variables.set(variable, value);
+    } else if (value !== "" && value !== "-") {
+      current = path.resolve(current, value);
+      directories.add(current);
+    }
+  }
+  return { directories, variables };
+}
+
+// Where a path can start and end in a command: a whole shell word, what a pair
+// of quotes holds (a path with a space, in code the command carries), and a run
+// of characters with no quote or punctuation around it.
+const NAMED_PATHS = [
+  /((?:"[^"\n]*"|'[^'\n]*'|\\ |\$\{\w+\}|[^\s"'`\\;&|<>(){}=,:*?!])+)/g,
+  /"([^"\n]*)"/g,
+  /'([^'\n]*)'/g,
+  /((?:\$\{\w+\}|[^\s"'`\\;&|<>(){}=,:*?!])+)/g,
+];
+const MAX_PATH_LENGTH = 1024;
+
+// Every file in a checkout that the command spells the path of, absolutely or
+// as seen from a directory it runs in, with its mtime. A bare file name counts
+// only from the directory that holds the file: a parallel agent's
+// `permissions/location.ts` saved during a command that writes
+// `routes/location.ts` is not this one's.
+function filesNamedBy(command, cwd) {
+  const text =
+    process.platform === "win32" ? command.replaceAll("\\", "/") : command;
+  const { directories, variables } = readShellCommand(text, cwd);
+  // A script in a heredoc can `cd` into many folders this computer has none of.
+  const existing = [...directories].filter((directory) =>
+    fs.existsSync(directory),
+  );
+  const names = new Set();
+  for (const pattern of NAMED_PATHS) {
+    for (const [, name] of text.matchAll(pattern)) {
+      // As written too, for a file whose own name has a `$` in it.
+      names.add(name).add(expandShellWord(name, variables));
+    }
+  }
   const files = {};
-  const entries = stdout.split("\0");
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index];
-    if (entry.length < 4) {
+  for (const name of names) {
+    // `//host/share` would send Windows looking for the host.
+    if (!name || name.length > MAX_PATH_LENGTH || name.startsWith("//")) {
       continue;
     }
-    // A rename names its source next, which is not a file to record.
-    if (entry[0] === "R" || entry[0] === "C") {
-      index += 1;
-    }
-    const absolutePath = path.join(repoRoot, entry.slice(3));
-    try {
-      files[absolutePath] = fs.statSync(absolutePath).mtimeMs;
-    } catch {
-      // Deleted: nothing to format.
+    for (const directory of path.isAbsolute(name) ? [cwd] : existing) {
+      const filePath = path.resolve(directory, name);
+      if (files[filePath] !== undefined) {
+        continue;
+      }
+      let stat;
+      try {
+        stat = fs.statSync(filePath, { throwIfNoEntry: false });
+      } catch {
+        // Not a path this computer can have.
+      }
+      if (stat?.isFile() && getCheckoutRoot(filePath)) {
+        files[filePath] = stat.mtimeMs;
+      }
     }
   }
   return files;
 }
 
-// A `cd` or `pushd` target, with `~`, `$VAR` and `${VAR}` expanded the way
-// the shell would; a single-quoted target is taken literally.
-function expandShellWord(word) {
-  if (word.startsWith("'")) {
-    return word.slice(1, -1);
-  }
-  const unquoted = word.startsWith('"') ? word.slice(1, -1) : word;
-  const tilde =
-    unquoted === "~" || unquoted.startsWith("~/")
-      ? os.homedir() + unquoted.slice(1)
-      : unquoted;
-  return tilde.replaceAll(
-    /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g,
-    (_, braced, bare) => process.env[braced ?? bare] ?? "",
-  );
+function shellCommand(data) {
+  return typeof data.tool_input?.command === "string"
+    ? data.tool_input.command
+    : "";
 }
 
-// The session's directory and every directory the command changes into, in
-// order, each resolved against the one before it.
-function shellDirectories(command, cwd) {
-  const directories = [cwd];
-  let current = cwd;
-  const cdPattern =
-    /(?:^|[;&|(\n])\s*(?:cd|pushd)\s+("[^"]*"|'[^']*'|[^\s;&|)]+)/g;
-  for (const match of command.matchAll(cdPattern)) {
-    const target = expandShellWord(match[1]);
-    if (target === "" || target === "-") {
-      continue;
-    }
-    current = path.resolve(current, target);
-    directories.push(current);
-  }
-  return directories;
-}
-
-// Dirty files across every checkout of ours the command may write in, each
-// checkout read once.
-async function shellDirtyFiles({ cwd, data }) {
-  const command =
-    typeof data.tool_input?.command === "string" ? data.tool_input.command : "";
-  const roots = new Set();
-  for (const directory of shellDirectories(command, data.cwd ?? cwd)) {
-    // From inside the directory, since the lookup starts at a path's parent.
-    const root = getCheckoutRoot(path.join(directory, "_"));
-    if (root && isOwnCheckout(root)) {
-      roots.add(root);
-    }
-  }
-  if (roots.size === 0) {
-    return undefined;
-  }
-  const results = await Promise.all([...roots].map((root) => dirtyFiles(root)));
-  return Object.assign({}, ...results.filter(Boolean));
-}
-
-async function snapshotBeforeShell({ cwd, data }) {
-  const files = await shellDirtyFiles({ cwd, data });
-  if (!files || !data.session_id) {
+function snapshotBeforeShell({ cwd, data }) {
+  if (!data.session_id) {
     return;
   }
+  // PostToolUse's own cwd is wherever the command ended.
+  const startedIn = data.cwd ?? cwd;
+  const at = Date.now();
+  const files = filesNamedBy(shellCommand(data), startedIn);
   try {
     const file = shellSnapshotFile(data.session_id, data.tool_use_id);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(files));
+    fs.writeFileSync(file, JSON.stringify({ at, files, startedIn }));
   } catch {
     // Best effort -- without a snapshot this command's writes go unrecorded.
   }
 }
 
-// Whether the command spells the file's path as seen from one of the
-// directories it runs in, or absolutely. A bare file name counts only from the
-// directory that holds the file: a parallel agent's `permissions/location.ts`
-// saved during a command that writes `routes/location.ts` is not this one's.
-function commandNamesFile(command, directories, filePath) {
-  const spellings = new Set([filePath]);
-  for (const directory of directories) {
-    const relativePath = path.relative(directory, filePath);
-    if (!relativePath.startsWith("..") && !path.isAbsolute(relativePath)) {
-      spellings.add(relativePath);
-    }
-  }
-  return [...spellings].some((spelling) => {
-    const slashed = spelling.replaceAll("\\", "/");
-    // Not the tail of a longer path or name.
-    const escaped = slashed.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(`(?<![\\w./-])(?:\\./)?${escaped}(?![\\w])`).test(
-      command.replaceAll("\\", "/"),
-    );
-  });
-}
-
-async function recordShellEdits({ cwd, data }) {
+// Records the files the command wrote and returns them.
+async function recordShellEdits({ data }) {
   if (!data.session_id) {
-    return;
+    return [];
   }
   const snapshot = shellSnapshotFile(data.session_id, data.tool_use_id);
   let before;
@@ -668,91 +725,307 @@ async function recordShellEdits({ cwd, data }) {
     before = JSON.parse(fs.readFileSync(snapshot, "utf8"));
     fs.unlinkSync(snapshot);
   } catch {
-    return;
+    return [];
   }
-  const after = await shellDirtyFiles({ cwd, data });
-  if (!after) {
-    return;
+  const { at, files, startedIn } = before;
+  const changed = Object.entries(filesNamedBy(shellCommand(data), startedIn))
+    .filter(([filePath, mtime]) => files[filePath] !== mtime)
+    .map(([filePath]) => filePath);
+  if (changed.length === 0) {
+    return [];
   }
-  // Only a file the command names: a heredoc, sed -i and a script written
-  // inline all name what they write, and a parallel agent's file saved
-  // during a long command never appears in this one's text.
-  const command =
-    typeof data.tool_input?.command === "string" ? data.tool_input.command : "";
-  const directories = shellDirectories(command, data.cwd ?? cwd);
-  const changed = Object.entries(after)
-    .filter(([filePath, mtime]) => before[filePath] !== mtime)
-    .filter(([filePath]) => commandNamesFile(command, directories, filePath))
-    .map(([filePath]) => filePath)
-    .filter((filePath) => {
-      const repoRoot = getCheckoutRoot(filePath);
-      return (
-        repoRoot !== undefined &&
-        getSafeRelativePath({ filePath, repoRoot }) !== undefined
+  ownCheckouts = await listOwnCheckouts();
+  const recorded = await Promise.all(
+    groupByCheckout(changed).map(async ({ relativePaths, repoRoot }) => {
+      const dirty = await dirtyFiles(repoRoot, relativePaths);
+      if (!dirty) {
+        return [];
+      }
+      // A file with no change left in it was written and committed by this
+      // command, or only put back as it was, which is no edit. The committed
+      // one waits for Stop, which says when it rewrites a committed file.
+      const written = relativePaths.filter((file) => dirty.has(file));
+      const clean = relativePaths.filter((file) => !dirty.has(file));
+      const committed =
+        clean.length > 0
+          ? await filesCommittedSince(repoRoot, clean, at)
+          : new Set();
+      const absolute = (file) => path.join(repoRoot, file);
+      await Promise.all(
+        written.map((file) => formatEditedFile({ filePath: absolute(file) })),
       );
-    });
-  await Promise.all(changed.map((filePath) => formatEditedFile({ filePath })));
-  for (const filePath of changed) {
+      return [
+        ...written,
+        ...clean.filter((file) => committed.has(file)),
+      ].map((file) => absolute(file));
+    }),
+  );
+  for (const filePath of recorded.flat()) {
     recordSessionEdit(ledgerId(data), filePath);
   }
+  return recorded.flat();
 }
 
 // -------------------------------------------------------------------------
-// Tests that did not finish
+// Notes
 //
-// A package's run stopped at the deadline, or a test that ran into its own time
-// limit, which on a busy computer is usually the load. Everything a Stop hook
-// can say to the agent, additionalContext included, starts another turn, which
-// neither is worth. They wait in a file keyed by session instead, one package
-// or `<file> > <test>` a line, and reach the agent with its next prompt or
-// shell command, whichever comes first. A subagent's go to the session that
+// What a Stop found that is not worth a turn: tests that did not run or finish,
+// a step of the repo's own that did not, a committed file a fixer rewrote, and
+// words that may be misspelled. Everything a Stop hook can say to the agent,
+// additionalContext included, starts another turn, so they wait in a file keyed
+// by session instead, one Stop a line, and reach the agent with its next prompt
+// or shell command, whichever comes first. A subagent's go to the session that
 // started it, which is the one that lands or pushes the work.
 // -------------------------------------------------------------------------
 
-function stoppedTestsFile(sessionId) {
+const NOTE_KINDS = [
+  "cut",
+  "timedOut",
+  "passedAlone",
+  "notRun",
+  "rewritten",
+  "spelling",
+];
+
+function notesFile(sessionId) {
   return path.join(
     os.tmpdir(),
     "instrument-agent-hooks",
-    `${sessionId}.stopped-tests`,
+    `${sessionId}.notes`,
   );
 }
 
-function recordStoppedTests(sessionId, { cut, timedOut }) {
-  const lines = [...cut, ...timedOut];
-  if (!sessionId || lines.length === 0) {
+function recordNotes(sessionId, found) {
+  if (!sessionId || !describeNotes(found)) {
     return;
   }
   try {
-    const file = stoppedTestsFile(sessionId);
+    const file = notesFile(sessionId);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, `${lines.join("\n")}\n`);
+    const notes = Object.fromEntries(
+      NOTE_KINDS.map((kind) => [kind, found[kind]]),
+    );
+    fs.appendFileSync(file, `${JSON.stringify(notes)}\n`);
   } catch {
     // Best effort: the person still sees the note on screen.
   }
 }
 
 // The hook output that tells the agent, or "{}" when nothing is waiting.
-function takeStoppedTestsNote(data) {
+function takeNotes(data) {
   if (!data.session_id || data.agent_id) {
     return "{}";
   }
-  const lines = takeLines(stoppedTestsFile(data.session_id));
-  if (lines.length === 0) {
+  const stops = takeLines(notesFile(data.session_id)).map((line) =>
+    JSON.parse(line),
+  );
+  if (stops.length === 0) {
     return "{}";
   }
-  const unfinished = describeUnfinished({
-    cut: lines.filter((line) => !line.includes(" > ")),
-    timedOut: lines.filter((line) => line.includes(" > ")),
-  });
+  const notes = Object.fromEntries(
+    NOTE_KINDS.map((kind) => [
+      kind,
+      [...new Set(stops.flatMap((stop) => stop[kind]))],
+    ]),
+  );
+  return hookContext(
+    data,
+    `From the checks when you or a subagent of yours last finished: ${describeNotes(notes)}`,
+  );
+}
+
+function hookContext(data, additionalContext) {
   return JSON.stringify({
     hookSpecificOutput: {
-      additionalContext: `From the checks when you or a subagent of yours last finished: ${unfinished} A landing script runs them again; before pushing to main any other way, run the ones your change affects.`,
+      additionalContext,
       hookEventName: data.hook_event_name,
     },
   });
 }
 
-// Delete session-edit files older than a week so /tmp does not accumulate.
+// -------------------------------------------------------------------------
+// Told once
+//
+// What an agent hears about once, however often it comes up again: a package's
+// AGENTS.md, and a word that is spelled the way it means to spell it.
+// -------------------------------------------------------------------------
+
+function toldFile(id) {
+  return path.join(os.tmpdir(), "instrument-agent-hooks", `${id}.told`);
+}
+
+function markTold(id, lines) {
+  if (!id || lines.length === 0) {
+    return;
+  }
+  try {
+    const file = toldFile(id);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${lines.join("\n")}\n`);
+  } catch {
+    // Best effort: it may be said again.
+  }
+}
+
+// -------------------------------------------------------------------------
+// Package rules
+//
+// Claude Code attaches a package's AGENTS.md when its own file tools read a
+// file there, which an agent that works from Bash or in another worktree may
+// never do. The first edit it makes in a package names the file, unless its
+// transcript shows it has read it.
+// -------------------------------------------------------------------------
+
+// The nearest AGENTS.md above a file and below its checkout's root.
+function packageRules(repoRoot, relativePath) {
+  let directory = path.dirname(relativePath);
+  while (directory !== ".") {
+    const rules = path.join(directory, "AGENTS.md");
+    if (fileExists(path.join(repoRoot, rules))) {
+      return rules;
+    }
+    directory = path.dirname(directory);
+  }
+}
+
+// A subagent's own calls are in a transcript of its own beside the session's,
+// one folder deeper when a workflow started it.
+function transcriptPath(data) {
+  if (typeof data.transcript_path !== "string") {
+    return;
+  }
+  if (!data.agent_id) {
+    return data.transcript_path;
+  }
+  const folder = path.join(
+    data.transcript_path.replace(/\.jsonl$/, ""),
+    "subagents",
+  );
+  const name = `agent-${data.agent_id}.jsonl`;
+  let workflows = [];
+  try {
+    workflows = fs.readdirSync(path.join(folder, "workflows"));
+  } catch {
+    // None ran.
+  }
+  return [
+    path.join(folder, name),
+    ...workflows.map((id) => path.join(folder, "workflows", id, name)),
+  ].find((file) => fileExists(file));
+}
+
+// Whether a transcript line shows the agent was given these rules: Claude Code
+// attached them, or a tool call names the file. A package's CLAUDE.md is the
+// same file by another name.
+function lineShowsRules(line, rules) {
+  let entry;
+  try {
+    entry = JSON.parse(line);
+  } catch {
+    return false;
+  }
+  const spellings = [rules, path.join(path.dirname(rules), "CLAUDE.md")];
+  const isRules = (file) =>
+    typeof file === "string" &&
+    spellings.some((spelling) => path.normalize(file).endsWith(path.sep + spelling));
+  if (entry.attachment?.type === "nested_memory") {
+    return isRules(entry.attachment.path);
+  }
+  const content = entry.message?.content;
+  return (
+    Array.isArray(content) &&
+    content.some(
+      ({ input, type }) =>
+        type === "tool_use" &&
+        (isRules(input?.file_path) ||
+          (typeof input?.command === "string" &&
+            Object.keys(filesNamedBy(input.command, entry.cwd ?? "/")).some(
+              (file) => isRules(file),
+            ))),
+    )
+  );
+}
+
+// Read in chunks and parsed only where a line can matter: a long session's
+// transcript is hundreds of megabytes.
+async function hasReadRules(transcript, rules) {
+  if (!transcript || !fileExists(transcript)) {
+    return false;
+  }
+  let rest = Buffer.alloc(0);
+  const shows = (lines) => {
+    for (const name of ["AGENTS.md", "CLAUDE.md"]) {
+      let at = lines.indexOf(name);
+      while (at !== -1) {
+        const next = lines.indexOf("\n", at);
+        const end = next === -1 ? lines.length : next;
+        const line = lines.subarray(lines.lastIndexOf("\n", at) + 1, end);
+        if (
+          (line.includes('"nested_memory"') || line.includes('"tool_use"')) &&
+          lineShowsRules(line.toString("utf8"), rules)
+        ) {
+          return true;
+        }
+        at = lines.indexOf(name, end);
+      }
+    }
+    return false;
+  };
+  for await (const chunk of fs.createReadStream(transcript, {
+    highWaterMark: 4 * 1024 * 1024,
+  })) {
+    const read = Buffer.concat([rest, chunk]);
+    const end = read.lastIndexOf("\n") + 1;
+    if (shows(read.subarray(0, end))) {
+      return true;
+    }
+    rest = read.subarray(end);
+  }
+  return shows(rest);
+}
+
+// The context that names the rules of each package these files are the agent's
+// first edits in, or "".
+async function describePackageRules(data, filePaths) {
+  const id = ledgerId(data);
+  if (!id || filePaths.length === 0) {
+    return "";
+  }
+  const told = new Set(readLines(toldFile(id)));
+  const found = new Map();
+  for (const { relativePaths, repoRoot } of groupByCheckout(filePaths)) {
+    for (const relativePath of relativePaths) {
+      const rules = packageRules(repoRoot, relativePath);
+      if (rules && rules !== relativePath && !told.has(rules)) {
+        const files = found.get(rules)?.relativePaths ?? [];
+        found.set(rules, {
+          relativePaths: [...files, relativePath],
+          repoRoot,
+        });
+      }
+    }
+  }
+  const sentences = [];
+  for (const [rules, { relativePaths, repoRoot }] of found) {
+    if ((await dropIgnored(repoRoot, relativePaths)).length === 0) {
+      continue;
+    }
+    markTold(id, [rules]);
+    if (await hasReadRules(transcriptPath(data), rules)) {
+      continue;
+    }
+    const file = path.join(repoRoot, rules);
+    const headings = [
+      ...fs.readFileSync(file, "utf8").matchAll(/^## (.+)$/gm),
+    ].map((match) => match[1].trim());
+    sentences.push(
+      `You changed ${path.dirname(rules)}. Its rules are in ${file}${headings.length > 0 ? ` (${headings.join("; ")})` : ""}. Read the sections your change touches before going on.`,
+    );
+  }
+  return sentences.join("\n");
+}
+
+// Delete the hook's files older than a week so /tmp does not accumulate.
 function pruneSessionEdits() {
   try {
     const directory = path.join(os.tmpdir(), "instrument-agent-hooks");
@@ -855,6 +1128,9 @@ function findTyposBinary(repoRoot) {
   return newest;
 }
 
+// The words typos would correct, one `<file>:<line>:<column>: ...` a line. They
+// are listed and never written: typos corrects any word it has a single
+// correction for, which rewrites names, ids and code it does not know.
 async function runTypos(repoRoot, files) {
   if (files.length === 0) {
     return "";
@@ -869,20 +1145,35 @@ async function runTypos(repoRoot, files) {
   // extend-exclude only while walking a directory itself, never to a path
   // handed to it, and the files excluded that way are excluded because their
   // misspellings ARE the content -- a British-English eval fixture, a document
-  // quoting the spellings it is about. Without this flag a turn that edits one
-  // silently corrects the thing it is demonstrating. What typos cannot correct
-  // unambiguously it leaves alone, and that surfaces in the CI spelling step.
-  await execTool(
+  // quoting the spellings it is about.
+  const { stdout } = await execTool(
     binary ?? process.execPath,
     [
       ...(binary ? [] : [runnerPath]),
-      "--write-changes",
+      "--format",
+      "brief",
       "--force-exclude",
       ...files,
     ],
     { cwd: repoRoot },
   );
-  return "";
+  return stdout;
+}
+
+// The possible misspellings this agent has not been told about.
+function newMisspellings(id, printed) {
+  const told = new Set(readLines(toldFile(id)));
+  const found = new Map();
+  for (const line of printed.split("\n")) {
+    const match = /^(.+?):\d+:\d+: (?:error: )?(.+)$/.exec(line);
+    // A word used twenty times in a file is one thing to look at.
+    const key = match && `${match[1]}: ${match[2]}`;
+    if (key && !told.has(key) && !found.has(key)) {
+      found.set(key, line.replace(": error: ", ": "));
+    }
+  }
+  markTold(id, [...found.keys()]);
+  return [...found.values()];
 }
 
 // The package.json a file belongs to: the nearest one at or below repoRoot.
@@ -990,6 +1281,9 @@ const VITEST_CONFIGS = ["ts", "mts", "js", "mjs"].map(
   (extension) => `vitest.config.${extension}`,
 );
 const MAX_FAILURES_REPORTED = 10;
+// Files that fail are run once more on one worker, since a busy computer fails
+// tests that pass alone. An edit that fails more files than this broke them.
+const MAX_FILES_RUN_ALONE = 5;
 
 function packageTestProjects(packageDirectory) {
   try {
@@ -1038,9 +1332,11 @@ async function ignoredFolderExcludes(packageDirectory) {
 const TIMED_OUT =
   /^(?:(?:\w*Error: )?(?:Test|Hook) timed out in \d+ms|Error: STACK_TRACE_ERROR\n)/;
 
-// The failures to report, and the tests that only ran past their time limit.
+// The failures to report by the name of their test, and the tests that ran past
+// their time limit. One that did can also fail an assertion on its way out, so
+// its first message decides.
 function describeFailures(report, packageDirectory) {
-  const lines = [];
+  const failures = new Map();
   const timedOut = [];
   for (const file of report.testResults ?? []) {
     const relativeFile = path.relative(packageDirectory, file.name);
@@ -1053,28 +1349,49 @@ function describeFailures(report, packageDirectory) {
       if (TIMED_OUT.test(file.message ?? "")) {
         timedOut.push(`${relativeFile} > (its setup)`);
       } else {
-        lines.push(`${relativeFile}\n  ${firstLines(file.message)}`);
+        failures.set(relativeFile, firstLines(file.message));
       }
     }
     for (const assertion of failed) {
-      const messages = assertion.failureMessages ?? [];
-      if (
-        messages.length > 0 &&
-        messages.every((message) => TIMED_OUT.test(message))
-      ) {
-        timedOut.push(`${relativeFile} > ${assertion.fullName}`);
-        continue;
+      const name = `${relativeFile} > ${assertion.fullName}`;
+      const message = assertion.failureMessages?.[0] ?? "";
+      if (TIMED_OUT.test(message)) {
+        timedOut.push(name);
+      } else {
+        failures.set(name, firstLines(message));
       }
-      lines.push(
-        `${relativeFile} > ${assertion.fullName}\n  ${firstLines(assertion.failureMessages?.[0])}`,
-      );
     }
   }
+  return { failures, timedOut };
+}
+
+function listFailures(failures) {
+  const lines = [...failures].map(([name, message]) => `${name}\n  ${message}`);
   const shown = lines.slice(0, MAX_FAILURES_REPORTED);
   if (lines.length > shown.length) {
     shown.push(`… and ${lines.length - shown.length} more`);
   }
-  return { failures: shown, timedOut };
+  return shown.join("\n");
+}
+
+function testFileOf(name) {
+  return name.split(" > ")[0];
+}
+
+// The tests a report says passed, and the files where all did, by the names
+// describeFailures gives them.
+function testsPassed(report, packageDirectory) {
+  return new Set(
+    (report.testResults ?? []).flatMap((file) => {
+      const relativeFile = path.relative(packageDirectory, file.name);
+      return [
+        ...(file.status === "passed" ? [relativeFile] : []),
+        ...(file.assertionResults ?? [])
+          .filter(({ status }) => status === "passed")
+          .map(({ fullName }) => `${relativeFile} > ${fullName}`),
+      ];
+    }),
+  );
 }
 
 function firstLines(message = "", count = 6) {
@@ -1143,6 +1460,7 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
   const sections = [];
   const cut = [];
   const timedOut = [];
+  const passedAlone = [];
   // One package at a time: each run already spreads across workers, and two
   // suites at once on a shared checkout is what the worker cap is there to avoid.
   for (const [packageDirectory, files] of byPackage) {
@@ -1164,17 +1482,16 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
     const options = [
       "--run",
       "--passWithNoTests",
-      "--maxWorkers=40%",
       ...packageTestProjects(packageDirectory),
       ...(await ignoredFolderExcludes(packageDirectory)),
       "--reporter=json",
       `--reporter=${FINISHED_FAILURES_REPORTER}`,
       `--outputFile=${outputFile}`,
     ];
-    const runVitest = (args, env) =>
+    const runVitest = (args, { env, maxWorkers = "40%" } = {}) =>
       execToolUntil(
         path.join(packageDirectory, "node_modules/.bin/vitest"),
-        [...args, ...options],
+        [...args, `--maxWorkers=${maxWorkers}`, ...options],
         {
           cwd: packageDirectory,
           env: {
@@ -1186,9 +1503,20 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
           timeout: Math.max(deadline - Date.now(), 1),
         },
       );
+    const takeReport = () => {
+      try {
+        return JSON.parse(fs.readFileSync(outputFile, "utf8"));
+      } catch {
+        return undefined;
+      } finally {
+        fs.rmSync(outputFile, { force: true });
+      }
+    };
     let stopped = await runVitest(["related", ...files], {
-      RELATED_TESTS_MAX_FILES: String(RELATED_TESTS_MAX_FILES),
-      TOO_MANY_TESTS_FILE: tooManyFile,
+      env: {
+        RELATED_TESTS_MAX_FILES: String(RELATED_TESTS_MAX_FILES),
+        TOO_MANY_TESTS_FILE: tooManyFile,
+      },
     });
     const tooMany = readLines(tooManyFile);
     fs.rmSync(tooManyFile, { force: true });
@@ -1203,40 +1531,70 @@ async function runRelatedTests(repoRoot, relativePaths, times = {}) {
       }
       stopped = await runVitest(named);
     }
+    const inRepo = (test) =>
+      packageName === "." ? test : `${packageName}/${test}`;
     // vitest exits non-zero on a failed test, so only a report that parses
     // counts. A run stopped at the deadline leaves none, and what it had
     // finished is read instead. One that crashed on its own config leaves none
     // either and is not the agent's to fix.
-    let report;
-    try {
-      report = JSON.parse(fs.readFileSync(outputFile, "utf8"));
-    } catch {
+    let report = takeReport();
+    const finished = report !== undefined;
+    if (!finished) {
       if (!stopped) {
+        fs.rmSync(finishedFailuresFile, { force: true });
         continue;
       }
       cut.push(`${packageName} (${STOPPED})`);
       times.cut = 1;
       report = readFinishedFailures(finishedFailuresFile);
-    } finally {
-      fs.rmSync(outputFile, { force: true });
-      fs.rmSync(finishedFailuresFile, { force: true });
     }
-    const { failures, timedOut: late } = describeFailures(
+    let { failures, timedOut: late } = describeFailures(
       report,
       packageDirectory,
     );
-    timedOut.push(...late.map((test) =>
-        packageName === "." ? test : `${packageName}/${test}`,
-      ));
-    if (failures.length > 0) {
-      sections.push(`${packageName}:\n${failures.join("\n")}`);
+    const failedFiles = [...new Set([...failures.keys()].map(testFileOf))];
+    if (
+      finished &&
+      failedFiles.length > 0 &&
+      failedFiles.length <= MAX_FILES_RUN_ALONE &&
+      Date.now() < deadline
+    ) {
+      await runVitest(
+        failedFiles.map((file) => path.join(packageDirectory, file)),
+        { maxWorkers: 1 },
+      );
+      const alone = takeReport();
+      if (alone) {
+        const again = describeFailures(alone, packageDirectory);
+        const passed = testsPassed(alone, packageDirectory);
+        passedAlone.push(
+          ...[...failures.keys()]
+            .filter((name) => passed.has(name))
+            .map(inRepo),
+        );
+        late.push(...again.timedOut.filter((name) => failures.has(name)));
+        failures = new Map(
+          [...failures].filter(
+            ([name]) => !passed.has(name) && !again.timedOut.includes(name),
+          ),
+        );
+      }
+    }
+    fs.rmSync(finishedFailuresFile, { force: true });
+    timedOut.push(...late.map(inRepo));
+    if (failures.size > 0) {
+      sections.push(`${packageName}:\n${listFailures(failures)}`);
     }
   }
   if (timedOut.length > 0) {
     times["timed-out"] = timedOut.length;
   }
+  if (passedAlone.length > 0) {
+    times["passed-alone"] = passedAlone.length;
+  }
   return {
     cut,
+    passedAlone,
     timedOut,
     tests: sections.length > 0 ? `${sections.join("\n\n")}\n` : "",
   };
@@ -1261,25 +1619,27 @@ function snapshotMtimes(repoRoot, relativePaths) {
   return mtimes;
 }
 
-// Returns whatever oxlint could not fix, what knip finds unused, which related
-// tests fail, and the packages and tests that ran out of time, when `report`
-// is set.
+const NOTHING_RELATED = { cut: [], passedAlone: [], tests: "", timedOut: [] };
+
+// Returns the files the fixers rewrote and, when `report` is set, whatever
+// oxlint could not fix, what knip finds unused, which related tests fail or did
+// not finish, and what may be misspelled.
 async function formatFiles(
   repoRoot,
   relativePaths,
   { report = false, times = {} } = {},
 ) {
   if (relativePaths.length === 0 || !isInstrumentRepoRoot(repoRoot)) {
-    return { cut: [], lint: "", tests: "", timedOut: [], unused: "" };
+    return {
+      ...NOTHING_RELATED,
+      lint: "",
+      misspelled: "",
+      rewritten: [],
+      unused: "",
+    };
   }
 
-  // Spelling first, so every pass below sees corrected text. Unfiltered by
-  // extension on purpose: typos reads prose, shell scripts, and TOML as
-  // readily as it reads code, and typos.toml is the one place that decides
-  // what is in scope.
-  await timed(times, "typos", () =>
-    runBatched(repoRoot, relativePaths, runTypos),
-  );
+  const asWritten = snapshotMtimes(repoRoot, relativePaths);
 
   const oxfmtFiles = relativePaths.filter((relativePath) =>
     OXFMT_EXT.test(relativePath),
@@ -1302,42 +1662,54 @@ async function formatFiles(
   // Lint fixes can change layout, so finish with oxfmt -- but only over the
   // files a fix actually rewrote.
   const after = snapshotMtimes(repoRoot, lintFiles);
-  const rewritten = lintFiles.filter(
+  const lintFixed = lintFiles.filter(
     (relativePath) =>
       OXFMT_EXT.test(relativePath) &&
       before.get(relativePath) !== after.get(relativePath),
   );
   await timed(times, "oxfmt", () =>
-    runBatched(repoRoot, rewritten, runOxfmt),
+    runBatched(repoRoot, lintFixed, runOxfmt),
+  );
+  const asFixed = snapshotMtimes(repoRoot, relativePaths);
+  const rewritten = relativePaths.filter(
+    (relativePath) => asWritten.get(relativePath) !== asFixed.get(relativePath),
   );
 
   // Last, over the code as the fixes left it: a fix that drops an unused
   // import can be what leaves an export unused, and the tests should see the
-  // code that will be committed. The two read and never write, so they run
-  // side by side.
-  const [unused, { cut, tests, timedOut }] = report
+  // code that will be committed. All three read and never write, so they run
+  // side by side. Spelling is unfiltered by extension on purpose: typos reads
+  // prose, shell scripts, and TOML as readily as it reads code, and typos.toml
+  // is the one place that decides what is in scope.
+  const [unused, related, misspelled] = report
     ? await Promise.all([
         timed(times, "knip", () => runKnip(repoRoot, relativePaths)),
         timed(times, "tests", () =>
           runRelatedTests(repoRoot, relativePaths, times),
         ),
+        timed(times, "typos", () =>
+          runBatched(repoRoot, relativePaths, runTypos),
+        ),
       ])
-    : ["", { cut: [], tests: "", timedOut: [] }];
+    : ["", NOTHING_RELATED, ""];
 
-  return { cut, lint: lintReport, tests, timedOut, unused };
+  return { ...related, lint: lintReport, misspelled, rewritten, unused };
 }
 
 // A checkout's own end-of-turn checks: `scripts/turn-end.ts`, when it has one,
 // over the files the turn edited there. `--regenerate` rewrites what a test
 // holds equal to an edited source, before anything reads it; without the flag
 // it runs the checks the repo keeps for edits that `vitest related` cannot
-// trace. It prints what is left to fix, and nothing when that is nothing.
+// trace. It prints what is left to fix, and nothing when that is nothing. A line
+// that starts with `not-run: ` says what it had no time for, which is a note
+// rather than something to fix.
 const TURN_END_SCRIPT = "scripts/turn-end.ts";
 const TURN_END_TIMEOUT_MS = 60_000;
+const NOT_RUN = "not-run: ";
 
 async function runTurnEnd(repoRoot, relativePaths, { regenerate = false } = {}) {
   if (!fileExists(path.join(repoRoot, TURN_END_SCRIPT))) {
-    return "";
+    return { notRun: [], toFix: "" };
   }
   const { stdout } = await execTool(
     process.execPath,
@@ -1348,7 +1720,13 @@ async function runTurnEnd(repoRoot, relativePaths, { regenerate = false } = {}) 
     ],
     { cwd: repoRoot, timeout: TURN_END_TIMEOUT_MS },
   );
-  return stdout;
+  const lines = stdout.split("\n");
+  return {
+    notRun: lines
+      .filter((line) => line.startsWith(NOT_RUN))
+      .map((line) => line.slice(NOT_RUN.length).trim()),
+    toFix: lines.filter((line) => !line.startsWith(NOT_RUN)).join("\n"),
+  };
 }
 
 // PostToolUse stays deliberately cheap: a single oxfmt on the one file that
@@ -1379,29 +1757,60 @@ function truncate(report) {
     : body;
 }
 
-// Says that silence about these tests is not a pass.
-function describeUnfinished({ cut, timedOut }) {
+function listFirst(items, separator = "; ") {
+  const more = items.length - MAX_FAILURES_REPORTED;
+  return `${items.slice(0, MAX_FAILURES_REPORTED).join(separator)}${more > 0 ? `${separator}and ${more} more` : ""}`;
+}
+
+// What a Stop found that does not block. Of the tests, it says that silence
+// about them is not a pass. The person is spared the spelling: many of those
+// words are right.
+function describeNotes(
+  { cut, notRun, passedAlone, rewritten, spelling, timedOut },
+  { toAgent = true } = {},
+) {
   const sentences = [];
   if (cut.length > 0) {
-    sentences.push(
-      `Not all related tests ran in ${cut.join("; ")}.`,
-    );
+    sentences.push(`Not all related tests ran in ${cut.join("; ")}.`);
   }
   if (timedOut.length > 0) {
-    const more = timedOut.length - MAX_FAILURES_REPORTED;
     sentences.push(
-      `These ran past their own time limit, usually because the computer was busy: ${timedOut.slice(0, MAX_FAILURES_REPORTED).join("; ")}${more > 0 ? `; and ${more} more` : ""}.`,
+      `These ran past their own time limit, usually because the computer was busy: ${listFirst(timedOut)}.`,
     );
   }
   if (sentences.length > 0) {
     sentences.push(
       "Treat what did not run or finish as not run, not as passing or failing.",
     );
+    if (toAgent) {
+      sentences.push(
+        "A landing script runs them again; before pushing to main any other way, run the ones your change affects.",
+      );
+    }
+  }
+  if (passedAlone.length > 0) {
+    sentences.push(
+      `These failed once and passed when run alone, usually because the computer was busy: ${listFirst(passedAlone)}.`,
+    );
+  }
+  if (notRun.length > 0) {
+    sentences.push(`Out of time at the end of the turn: ${notRun.join("; ")}.`);
+  }
+  if (rewritten.length > 0) {
+    sentences.push(
+      `The format hook rewrote these after they were committed, so commit the change: ${listFirst(rewritten)}.`,
+    );
+  }
+  if (toAgent && spelling.length > 0) {
+    sentences.push(
+      `Possible misspellings in files you changed; fix the ones that are, and leave names and code alone:\n${listFirst(spelling, "\n")}`,
+    );
   }
   return sentences.join(" ");
 }
 
-function buildReason({ cut, lint, tests, timedOut, turnEnd, unused }) {
+function buildReason(found) {
+  const { lint, tests, turnEnd, unused } = found;
   const sections = [];
   if (lint.trim()) {
     sections.push(
@@ -1423,9 +1832,9 @@ function buildReason({ cut, lint, tests, timedOut, turnEnd, unused }) {
       `The repo's own end-of-turn checks (scripts/turn-end.ts) found these in what you changed, which would fail at landing. Fix them before finishing:\n\n${truncate(turnEnd)}`,
     );
   }
-  const unfinished = describeUnfinished({ cut, timedOut });
-  if (sections.length > 0 && unfinished) {
-    sections.push(unfinished);
+  const notes = describeNotes(found);
+  if (sections.length > 0 && notes) {
+    sections.push(notes);
   }
   return sections.join("\n\n");
 }
@@ -1517,10 +1926,9 @@ async function checkEdits({ data, editedPaths }) {
   // Other runtimes (Codex "stop") do not honor the block contract, so they
   // keep formatting silently. Skip when stop_hook_active so the agent gets a
   // single fix attempt (no loops).
-  const shouldReport =
-    (data.hook_event_name === "Stop" ||
-      data.hook_event_name === "SubagentStop") &&
-    data.stop_hook_active !== true;
+  const fromClaude =
+    data.hook_event_name === "Stop" || data.hook_event_name === "SubagentStop";
+  const shouldReport = fromClaude && data.stop_hook_active !== true;
 
   // Each file is checked from its own checkout, so a session that edited a
   // worktree and then left it still has that work checked by the worktree's
@@ -1531,6 +1939,10 @@ async function checkEdits({ data, editedPaths }) {
   const found = {
     cut: [],
     lint: "",
+    notRun: [],
+    passedAlone: [],
+    rewritten: [],
+    spelling: [],
     tests: "",
     timedOut: [],
     turnEnd: "",
@@ -1544,25 +1956,38 @@ async function checkEdits({ data, editedPaths }) {
     }
     const start = performance.now();
     const times = {};
-    const regenerated = await timed(times, "regenerate", () =>
-      runTurnEnd(root, relativePaths, { regenerate: true }),
-    );
-    const { cut, lint, tests, timedOut, unused } = await formatFiles(
+    const [regenerated, uncommitted] = await Promise.all([
+      timed(times, "regenerate", () =>
+        runTurnEnd(root, relativePaths, { regenerate: true }),
+      ),
+      dirtyFiles(root, relativePaths),
+    ]);
+    const { misspelled, rewritten, ...problems } = await formatFiles(
       root,
       relativePaths,
       { report: shouldReport, times },
     );
-    found.cut.push(...cut);
-    found.timedOut.push(...timedOut);
-    found.lint += lint;
-    found.tests += tests;
-    found.unused += unused;
+    for (const [kind, value] of Object.entries(problems)) {
+      found[kind] = found[kind].concat(value);
+    }
+    if (fromClaude) {
+      found.notRun.push(...regenerated.notRun);
+      found.rewritten.push(
+        ...(uncommitted
+          ? rewritten
+              .filter((file) => !uncommitted.has(path.normalize(file)))
+              // In full, since it may be in a worktree the reader is not in.
+              .map((file) => path.join(root, file))
+          : []),
+      );
+    }
     if (shouldReport) {
-      found.turnEnd +=
-        regenerated +
-        (await timed(times, "turn-end", () =>
-          runTurnEnd(root, relativePaths),
-        ));
+      found.spelling.push(...newMisspellings(ledgerId(data), misspelled));
+      const checked = await timed(times, "turn-end", () =>
+        runTurnEnd(root, relativePaths),
+      );
+      found.turnEnd += regenerated.toFix + checked.toFix;
+      found.notRun.push(...checked.notRun);
     }
     const steps = Object.entries(times)
       .map(([step, ms]) => `${step}=${ms}`)
@@ -1574,14 +1999,14 @@ async function checkEdits({ data, editedPaths }) {
   }
 
   const reason = buildReason(found);
-  // A blocked agent reads about its unfinished tests in the reason.
+  // A blocked agent reads the notes in the reason.
   if (!reason || data.hook_event_name === "SubagentStop") {
-    recordStoppedTests(data.session_id, found);
+    recordNotes(data.session_id, found);
   }
   if (!reason) {
     // systemMessage ends the turn and shows the person the note.
-    const unfinished = describeUnfinished(found);
-    return unfinished ? JSON.stringify({ systemMessage: unfinished }) : "{}";
+    const note = describeNotes(found, { toAgent: false });
+    return note ? JSON.stringify({ systemMessage: note }) : "{}";
   }
   return JSON.stringify({
     decision: "block",
@@ -1592,33 +2017,35 @@ async function checkEdits({ data, editedPaths }) {
   });
 }
 
+// Formats and records what the event edited, and returns what to tell the agent.
 async function handleEdit({ cwd, data, eventName }) {
   if (
     eventName === "afterFileEdit" &&
     typeof data.file_path === "string" &&
     data.file_path.length > 0
   ) {
+    ownCheckouts = await listOwnCheckouts();
     const filePath = path.resolve(data.file_path);
     await formatEditedFile({ filePath });
     recordSessionEdit(ledgerId(data), filePath);
-    return;
+    return "";
   }
 
   if (eventName === "PreToolUse" && data.tool_name === "Bash") {
-    await snapshotBeforeShell({ cwd, data });
-    return;
+    snapshotBeforeShell({ cwd, data });
+    return "";
   }
 
   if (eventName !== "PostToolUse") {
-    return;
+    return "";
   }
 
   if (data.tool_name === "Bash") {
-    await recordShellEdits({ cwd, data });
-    return;
+    return describePackageRules(data, await recordShellEdits({ data }));
   }
 
   if (data.tool_name === "apply_patch") {
+    ownCheckouts = await listOwnCheckouts();
     const filePaths = getCodexEditedPaths(data).map((filePath) =>
       path.resolve(cwd, filePath),
     );
@@ -1628,7 +2055,7 @@ async function handleEdit({ cwd, data, eventName }) {
     for (const filePath of filePaths) {
       recordSessionEdit(ledgerId(data), filePath);
     }
-    return;
+    return "";
   }
 
   if (
@@ -1636,10 +2063,13 @@ async function handleEdit({ cwd, data, eventName }) {
     typeof data.tool_input?.file_path === "string" &&
     data.tool_input.file_path.length > 0
   ) {
+    ownCheckouts = await listOwnCheckouts();
     const filePath = path.resolve(data.tool_input.file_path);
     await formatEditedFile({ filePath });
     recordSessionEdit(ledgerId(data), filePath);
+    return describePackageRules(data, [filePath]);
   }
+  return "";
 }
 
 const raw = await readStdin();
@@ -1656,22 +2086,24 @@ try {
 let result = "{}";
 try {
   const cwd = process.cwd();
-  const [repoRoot, checkouts] = await Promise.all([
-    getRepoRoot(cwd),
-    listOwnCheckouts(),
-  ]);
-  ownCheckouts = checkouts;
   const eventName = normalizeEventName(data.hook_event_name);
 
   if (eventName === "Stop" || eventName === "SubagentStop") {
+    const [repoRoot, checkouts] = await Promise.all([
+      getRepoRoot(cwd),
+      listOwnCheckouts(),
+    ]);
+    ownCheckouts = checkouts;
     result = await handleStop({ data, repoRoot });
   } else {
-    await handleEdit({ cwd, data, eventName });
-    if (
+    const context = await handleEdit({ cwd, data, eventName });
+    if (context) {
+      result = hookContext(data, context);
+    } else if (
       eventName === "UserPromptSubmit" ||
       (eventName === "PreToolUse" && data.tool_name === "Bash")
     ) {
-      result = takeStoppedTestsNote(data);
+      result = takeNotes(data);
     }
   }
 } catch (error) {

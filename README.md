@@ -43,19 +43,20 @@ exit 1
 
 ## Verifying a change
 
-Both scripts run against a real consuming repo (one with `node_modules` installed) and confine their fixtures to a temp directory inside it, removed on exit. Neither touches anything else, apart from two temporary entries `smoke.mjs` adds to the repo's list of git worktrees, which matters because a consuming repo usually has work in progress.
+Both scripts run against a real consuming repo (one with `node_modules` installed) and confine their fixtures to a temp directory inside it, removed on exit. Neither touches anything else, apart from what `smoke.mjs` leaves in the repo's git folder (two temporary entries in its list of worktrees, and two commits on no branch), which matters because a consuming repo usually has work in progress.
 
 ```sh
 # land.sh's queue and batches, in throwaway repositories, check-slot.mjs's slots,
 # and which checkouts format.mjs acts in
 node --test test/*.test.mjs
 
-# 49 behavioural assertions: what formats when, what is left alone,
+# 73 behavioural assertions: what formats when, what is left alone,
 # the parallel-agent scoping guarantee, nested worktrees, blocking,
-# related tests and their deadline, shell edits, and degenerate input
+# related tests and their deadline, shell edits, package rules, notes,
+# and degenerate input
 node scripts/smoke.mjs <path-to-consuming-repo>
 
-# turn cost, cold and warm, optionally compared against any git ref
+# turn and shell command cost, cold and warm, optionally compared against any git ref
 node scripts/bench.mjs <path-to-consuming-repo> --packages 3 --baseline HEAD~1
 ```
 

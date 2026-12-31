@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Measures what a turn actually costs, against a real consuming repo.
+// Measures what a turn's end, and a shell command's two hook events, actually
+// cost, against a real consuming repo.
 //
 //   node scripts/bench.mjs <path-to-consuming-repo> [options]
 //
@@ -123,11 +124,45 @@ async function timeStop({ files, hook, repoRoot, sessionId }) {
   return Number(process.hrtime.bigint() - started) / 1e6;
 }
 
-async function measure({ files, hook, label, repoRoot, runs }) {
+// Both events around a shell command, which writes the first fixture or only
+// names it.
+async function timeShellCall({ files, hook, repoRoot, sessionId, writes }) {
+  const [file] = files;
+  fs.writeFileSync(file, UNFORMATTED_TS);
+  const command = `${writes ? "cat >" : "cat"} ${path.relative(repoRoot, file)}`;
+  let elapsed = 0;
+  for (const event of ["PreToolUse", "PostToolUse"]) {
+    const started = process.hrtime.bigint();
+    await run("node", [hook], {
+      cwd: repoRoot,
+      input: JSON.stringify({
+        cwd: repoRoot,
+        hook_event_name: event,
+        session_id: sessionId,
+        tool_input: { command },
+        tool_name: "Bash",
+        tool_use_id: "bench",
+      }),
+    });
+    elapsed += Number(process.hrtime.bigint() - started) / 1e6;
+    if (writes) {
+      fs.writeFileSync(file, `${UNFORMATTED_TS}\n`);
+    }
+  }
+  return elapsed;
+}
+
+const SCENARIOS = [
+  ["turn end", timeStop],
+  ["shell, no write", timeShellCall],
+  ["shell, one write", (options) => timeShellCall({ ...options, writes: true })],
+];
+
+async function measure({ files, hook, label, repoRoot, runs, time }) {
   const timings = [];
   for (let index = 0; index <= runs; index += 1) {
     timings.push(
-      await timeStop({
+      await time({
         files,
         hook,
         repoRoot,
@@ -178,17 +213,7 @@ async function main() {
     );
     console.log(`runs:     1 cold + ${runs} warm\n`);
 
-    const current = await measure({
-      files,
-      hook,
-      label: "current",
-      repoRoot,
-      runs,
-    });
-    console.log(
-      `current    cold ${current.cold.toFixed(0)}ms   warm ${current.warm.toFixed(0)}ms   [${current.warmAll.map((value) => value.toFixed(0)).join(", ")}]`,
-    );
-
+    const hooks = [["current", hook]];
     if (baseline) {
       const source = await run("git", ["show", `${baseline}:format.mjs`], {
         cwd: path.resolve(import.meta.dirname, ".."),
@@ -199,20 +224,36 @@ async function main() {
       }
       const baselineHook = path.join(fixtureDirectories[0], "baseline.mjs");
       fs.writeFileSync(baselineHook, source);
+      // The hook hands Vitest the reporter beside it, and tests end at once
+      // without one.
+      const reporter = "finished-failures-reporter.mjs";
+      fs.symlinkSync(
+        path.resolve(import.meta.dirname, "..", reporter),
+        path.join(fixtureDirectories[0], reporter),
+      );
+      hooks.push([baseline, baselineHook]);
+    }
 
-      const previous = await measure({
-        files,
-        hook: baselineHook,
-        label: "baseline",
-        repoRoot,
-        runs,
-      });
-      console.log(
-        `${baseline.padEnd(10)} cold ${previous.cold.toFixed(0)}ms   warm ${previous.warm.toFixed(0)}ms   [${previous.warmAll.map((value) => value.toFixed(0)).join(", ")}]`,
-      );
-      console.log(
-        `\nwarm speedup: ${(previous.warm / current.warm).toFixed(2)}x`,
-      );
+    for (const [scenario, time] of SCENARIOS) {
+      console.log(scenario);
+      const warm = [];
+      for (const [name, file] of hooks) {
+        const result = await measure({
+          files,
+          hook: file,
+          label: name === "current" ? name : "baseline",
+          repoRoot,
+          runs,
+          time,
+        });
+        warm.push(result.warm);
+        console.log(
+          `  ${name.padEnd(10)} cold ${result.cold.toFixed(0)}ms   warm ${result.warm.toFixed(0)}ms   [${result.warmAll.map((value) => value.toFixed(0)).join(", ")}]`,
+        );
+      }
+      if (warm.length > 1) {
+        console.log(`  warm speedup: ${(warm[1] / warm[0]).toFixed(2)}x`);
+      }
     }
   } finally {
     for (const directory of fixtureDirectories) {
