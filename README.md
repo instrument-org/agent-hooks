@@ -31,6 +31,8 @@ echo "land: agent-hooks is not installed; run pnpm install" >&2
 exit 1
 ```
 
+A repo whose `land-checks.sh` answers `modes` with a list naming `chosen` leaves the checks to whoever is landing. They run the ones their change needs beforehand, and `land.sh` runs none: it holds the turn only to rebase, fast-forward and push.
+
 `check-slots.sh` is what bounds landings, and any other heavy check a repo's hooks run, to a number at once across every checkout; source it and see its header.
 
 `check-slot.mjs` runs one command under such a limit, shared by every repo on the computer, for a check that sessions start themselves: `node check-slot.mjs types 2 tsc --noEmit`. Commands of every name also share one total, a place for every four cores, so tests, type checks and builds together stay within what the computer can run; a landing's checks are left out of it. A package script reaches it through a script of the consuming repo's own (`scripts/tsc.ts`) that looks in the checkout's `node_modules`, then the primary checkout's, and runs the command alone when neither has it, so a worktree that has not installed since still checks its types.

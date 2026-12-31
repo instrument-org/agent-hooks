@@ -18,6 +18,11 @@
 #                                            # files the landing changes too
 #   scripts/land-checks.sh ci <target>       # the repo's CI on the change, before queuing
 #
+# A repo whose land-checks.sh answers `modes` with a list naming `chosen` leaves
+# the checks to whoever is landing: they run the ones their change needs
+# beforehand, and the landing runs none. It holds the turn only to rebase,
+# fast-forward and push, and joins no batch, since it has no checks to share.
+#
 # `moved` and `ci` are optional: a repo whose land-checks.sh answers `modes`
 # with a list naming one gets it. Any other gets `all` in place of `moved`,
 # and no `ci` step. A tree that passed
@@ -112,6 +117,13 @@ branch=$(git branch --show-current)
 [[ -n "$branch" ]] || fail "the worktree is on a detached HEAD; commit on a branch first"
 [[ "$branch" != "$target" ]] || fail "this worktree is on $target itself; commit on a branch to land"
 [[ -n "$target_root" ]] || fail "no checkout is on $target; check it out somewhere first"
+# Whether the repo leaves the checks to whoever is landing, by the target's own
+# land-checks.sh, so a branch from before it said so lands the same way.
+chosen=false
+if "$target_root/scripts/land-checks.sh" modes 2> /dev/null | grep -qw chosen; then
+  chosen=true
+  alone=true
+fi
 # Untracked files count: removing the worktree once it lands deletes them.
 uncommitted() {
   git -C "$worktree_root" status --porcelain --ignore-submodules=untracked
@@ -431,7 +443,7 @@ rebase_onto_target() {
   # Nor does it install what the target's new lockfile adds, and the checks
   # would fail on the missing packages. A worktree with no node_modules of its
   # own uses the primary checkout's.
-  if [[ -d "$worktree_root/node_modules" &&
+  if [[ "$chosen" == false && -d "$worktree_root/node_modules" &&
     "$(git rev-parse --quiet --verify HEAD:pnpm-lock.yaml || true)" != "$lockfile" ]]; then
     (cd "$worktree_root" && pnpm install --frozen-lockfile --reporter=silent) ||
       fail "$target changed the lockfile, and pnpm install failed in $worktree_root; fix that, then rerun"
@@ -518,6 +530,7 @@ run_check() {
 # and this branch checked alone, in full.
 check() {
   local size=$((${#batch[@]} + 1)) tree
+  [[ "$chosen" == false ]] || return 0
   tree=$(git rev-parse 'HEAD^{tree}')
   if [[ "$1" == all && -e "$passed/$tree" ]]; then
     echo "land: this tree passed the checks before; not checking it again"
@@ -622,6 +635,8 @@ while true; do
   if ((${#batch[@]} < size)); then
     # Dissolving the batch checked this branch alone already.
     continue
+  elif [[ "$chosen" == true ]]; then
+    echo "land: $target moved; rebased onto it"
   elif [[ -n "$both" && "$checks_moved" == true ]]; then
     echo "land: $target moved and changed files this landing changes; checking those again"
     # shellcheck disable=SC2086

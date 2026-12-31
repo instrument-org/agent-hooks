@@ -191,6 +191,43 @@ test("landing queue and batches", { concurrency: 4, timeout: 120_000 }, (t) => {
     }
   });
 
+  t.test("runs no checks and takes no batch where the repo leaves the checks to the landing", async () => {
+    const repo = makeRepo();
+    const names = ["broken-a", "b", "c", "d"];
+    for (const name of names) repo.branch(name, { [`${name}.txt`]: name });
+    const extraEnv = { LAND_TEST_MODES: "preview all types chosen after-push" };
+
+    const results = await Promise.all(names.map((name) => repo.land(name, { extraEnv })));
+
+    for (const result of results) {
+      landed(result);
+      assert.ok(repo.onMain(`${result.name}.txt`));
+      assert.match(result.out, /after-push main [0-9a-f]{40}\)/);
+      assert.ok(!result.out.includes("batch"), result.out);
+    }
+    assert.deepEqual(repo.checks(), []);
+    assert.equal(
+      repo.git(repo.main, "rev-parse", "origin/main"),
+      repo.git(repo.main, "rev-parse", "main"),
+    );
+    assert.deepEqual(repo.queueLeft(), []);
+  });
+
+  t.test("stops on a conflict with the target where the repo leaves the checks to the landing", async () => {
+    const repo = makeRepo();
+    repo.branch("a", { README: "a\n" });
+    repo.branch("b", { README: "b\n" });
+    const extraEnv = { LAND_TEST_MODES: "chosen" };
+
+    landed(await repo.land("a", { extraEnv }));
+    const { code, out } = await repo.land("b", { extraEnv });
+
+    assert.equal(code, 1, out);
+    assert.match(out, /stopped on a conflict/);
+    assert.equal(repo.git(repo.main, "show", "main:README"), "a");
+    assert.deepEqual(repo.queueLeft(), []);
+  });
+
   t.test("keeps a branch that gained a commit after a batch took it", async () => {
     const repo = makeRepo();
     repo.branch("first", { "first.txt": "1" });
